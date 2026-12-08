@@ -31,19 +31,19 @@ This study asks which individual, family, school and attitudinal factors identif
 ### Lifetime substance use
 Alcohol remains the most commonly tried substance, tobacco declines steadily, and marijuana rises from 2011 to 2015 before falling.
 
-![Lifetime substance use, 2001–2023](figures/lifetime_use.png)
+![Lifetime substance use, 2001–2023](plots/Substance_Use_General.png)
 
 ### High-risk class over time
 The weighted share peaks in 2015 and falls to about 10% in 2023. It is higher among students aged 16–18 and those who see little or no risk in marijuana.
 
-![High-risk share by year](figures/high_risk_share.png)
-![High-risk share by age, risk perception and sex](figures/high_risk_by_group.png)
+![High-risk share by year](plots/High_Risk_Share_General.png)
+![High-risk share by age, risk perception and sex](plots/High_Risk_Share_by_Group.png)
 
 ### Model performance
 XGBoost scored highest (ROC AUC 0.818) and LASSO lowest (about 0.78).
 
-![ROC curves, out-of-time test](figures/roc.png)
-![Observed vs. predicted calibration](figures/calibration.png)
+![ROC curves, out-of-time test](plots/ROC_Scores.png)
+![Observed vs. predicted calibration](plots/Observed_vs._Predicted_Scores_Models.png)
 
 ### Top predictors (relative importance)
 
@@ -58,7 +58,7 @@ XGBoost scored highest (ROC AUC 0.818) and LASSO lowest (about 0.78).
 ### Interaction: risk perception × mother's reaction
 High-risk share by survey response code. The highest cell is 62%, at the lowest risk-perception code.
 
-![High-risk share by perceived risk and maternal reaction](figures/risk_by_reaction.png)
+![High-risk share by perceived risk and maternal reaction](plots/Share_by_Reaction.png)
 
 ## Key Takeaways
 
