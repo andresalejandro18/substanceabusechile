@@ -18,7 +18,7 @@ This study asks which individual, family, school and attitudinal factors identif
 
 ## Process
 
-![Three-phase research workflow](figures/workflow.png)
+![Three-phase research workflow](<plots/Method Approach.png>)
 
 1. **Exploration:** review of survey questions, summary statistics and EDA.
 2. **Risk definition:** latent class analysis (LCA) on lifetime and past-30-day use of tobacco, alcohol and marijuana, giving low, moderate and high-risk classes.
