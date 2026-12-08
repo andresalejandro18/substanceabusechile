@@ -1,11 +1,80 @@
-# Family Dynamics and Youth Risk for Substance Abuse: A Study in Chile
-*Capstone Project for Data Science - Biostatistics Concentration* \
-*Spring 2026 - Fall 2026*
+# Youth Risk for Substance Abuse & Family Dynamics: A Study in Chile
 
-## Abstract
+Capstone project, IDC 6940 Capstone in Data Science
+**Author:** Andres Davila · **Instructor:** Dr. Ananda M. Mondal · **Mentor:** Dr. Zoran Bursac
 
-Chile is regarded as one of the most stable countries in Latin America; however, the country has recently been observing a rise in illicit drug trafficking and consumption. Despite maintaining a secure economy and democracy after the dictatorship of Augusto Pinochet, Chile is struggling with the rise of crime and drug trafficking. This has caused growing concerns among the general public, specifically how it has impacted Chilean youth and what it can mean for the future. While external social factors contribute to the rise of drug consumption among Chilean adolescents, it is important to note that family dynamics can impact youth and be a predictive factor for the rise of drug consumption. This case study investigates what combinations of risk factors predict the youth groups most likely to consume drugs, through the use of predictive modeling. To
-determine the combinations, data was acquired from the Servicio Nacional para la Prevención y Rehabilitación del Consumo de Drogas y Alcohol (SENDA), a department under the Chilean Interior Ministry. The data comes from an annual questionnaire given to students in the 8° básico y 4° medio in the Chilean school system (equivalent to 8th grade and 12th grade in the U.S. school system). The questions in the survey relate to the family dynamics at home, their history of drug consumption, and their academic performance in school. The dataset will have responses from 2001 to 2023 for the analysis. This analysis will include preliminary patterns within the region, such as demographic patterns and descriptive statistics, that will determine which factors can be implemented into the predictive modeling. The predictive modeling generates an understanding of how drug crimes and substance abuse go hand-in-hand in Chile, a heavily debated issue during the 2025 presidential elections. In addition, it provides insights into how Chile responds to substance treatment policies and tackles drug trafficking throughout the nation.
+## Overview
 
-## Methodology
+This study asks which individual, family, school and attitudinal factors identify Chilean students (ages 13–18) most likely to belong to a **high-risk substance use class**, and how well those factors explain change over time.
 
+**Research questions**
+1. What is the relationship between parental attitudes and youth behavior?
+2. Do prevention programs show improvement in reducing consumption rates?
+3. How do family dynamics relate to risk?
+
+## Data
+
+[SENDA](https://www.senda.gob.cl/) *Estudio Nacional de Drogas en Población Escolar* (ENPE): 12 biennial survey waves, 2001–2023, filtered to ages 13–18.
+
+## Process
+
+![Three-phase research workflow](figures/workflow.png)
+
+1. **Exploration:** review of survey questions, summary statistics and EDA.
+2. **Risk definition:** latent class analysis (LCA) on lifetime and past-30-day use of tobacco, alcohol and marijuana, giving low, moderate and high-risk classes.
+3. **Modeling:** LASSO, Random Forest and XGBoost with survey weights, cross-validation tuning and out-of-time evaluation.
+
+**Tools:** R / RStudio
+
+## Results
+
+### Lifetime substance use
+Alcohol remains the most commonly tried substance, tobacco declines steadily, and marijuana rises from 2011 to 2015 before falling.
+
+![Lifetime substance use, 2001–2023](figures/lifetime_use.png)
+
+### High-risk class over time
+The weighted share peaks in 2015 and falls to about 10% in 2023. It is higher among students aged 16–18 and those who see little or no risk in marijuana.
+
+![High-risk share by year](figures/high_risk_share.png)
+![High-risk share by age, risk perception and sex](figures/high_risk_by_group.png)
+
+### Model performance
+XGBoost scored highest (ROC AUC 0.818) and LASSO lowest (about 0.78).
+
+![ROC curves, out-of-time test](figures/roc.png)
+![Observed vs. predicted calibration](figures/calibration.png)
+
+### Top predictors (relative importance)
+
+| Rank | LASSO | Random Forest | XGBoost |
+|---|---|---|---|
+| 1 | Perceived risk of marijuana (57.8%) | Perceived risk of marijuana (32.8%) | Perceived risk of marijuana (52.8%) |
+| 2 | Age (19.7%) | Mother's reaction to marijuana (9.7%) | Mother's reaction to marijuana (11.5%) |
+| 3 | Drugs in school (8.7%) | Age (9.6%) | Age (9.5%) |
+| 4 | Mother's reaction to marijuana (7.0%) | Father's reaction to marijuana (8.6%) | Father's reaction to marijuana (5.8%) |
+| 5 | Drugs near school (3.9%) | Father's reaction to alcohol (6.6%) | Drugs in school (5.0%) |
+
+### Interaction: risk perception × mother's reaction
+High-risk share by survey response code. The highest cell is 62%, at the lowest risk-perception code.
+
+![High-risk share by perceived risk and maternal reaction](figures/risk_by_reaction.png)
+
+## Key Takeaways
+
+- Perceived risk of marijuana is the strongest predictor in all three models.
+- Parental reactions to marijuana and age are also important.
+- The models reproduced the decline through 2021 but did not follow it in 2023, suggesting the relationship between factors and use changed.
+- These are **predictive associations, not causal effects**.
+
+## Limitations
+
+- Social protests (2011, 2019) and the COVID-19 pandemic affected data collection.
+- Not all questions were asked consistently across waves.
+- Survey weights were unavailable for 2005, 2009 and 2017.
+- Responses are self-reported.
+
+## Future Work
+
+- Evaluate Chile's drug prevention programs.
+- Compare with similar school surveys in Colombia and Uruguay.
