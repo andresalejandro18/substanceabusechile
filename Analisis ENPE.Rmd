@@ -1,0 +1,2323 @@
+---
+title: "Análisis ENPE"
+author: "Andres Davila"
+date: "2026-08-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Bibliotecas y Mapa de Chile
+
+```{r}
+
+library(haven)
+library(fs)
+library(remotes)
+library(sf)
+library(ggplot2)
+library(leaflet)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(tigris)
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(chilemapas)
+library(viridis)
+library(purrr)
+library(tibble)
+library(Rcpp)
+library(kableExtra)
+library(stringr)
+library(stringi)
+
+```
+
+```{r}
+
+# Chile Map
+
+chile_states <- ne_states(country = "Chile", returnclass = "sf")
+
+ggplot(data = chile_states) +
+  geom_sf(fill = "grey95", color = "black", linewidth = 0.3) +
+  coord_sf(xlim = c(-76, -66), ylim = c(-56, -17)) + # Focus on mainland Chile
+  theme_minimal()
+
+theme_academic <- function(base_size = 11) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title = element_text(face = "bold", size = 12, hjust = 0),
+      plot.subtitle = element_text(size = 10, color = "grey30", hjust = 0),
+      strip.text = element_text(face = "bold", size = 10),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(color = "grey92", linewidth = 0.3),
+      legend.position = "right",
+      legend.title = element_text(size = 9, face = "bold"),
+      legend.text = element_text(size = 8)
+    )
+}
+
+```
+
+## Importación de datos
+
+```{r}
+
+enpe_dir <- "/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS"
+
+enpe_file_paths <- dir_ls(enpe_dir, recurse = TRUE, glob = "*.dta")
+
+enpe_list <- enpe_file_paths %>% 
+  set_names(str_extract(enpe_file_paths, "20\\d{2}")) %>% 
+  map(~ read_dta(.x, encoding = "latin1"))
+
+names(enpe_list)
+cat("Number of datasets:", length(enpe_list), "\n")
+cat("Dataset years:", paste(names(enpe_list), collapse = ", "), "\n\n")
+
+
+```
+
+```{r}
+
+enpe_resumen <- map_dfr(enpe_list, ~{
+  tibble(
+    rows = nrow(.x),
+    columns = ncol(.x),
+    total_cells = nrow(.x) * ncol(.x),
+    size_mb = round(as.numeric(object.size(.x)) / 1024^2, 2)
+  )
+}, .id = "year")
+
+print(enpe_resumen)
+
+missing_stats <- function(df) {
+  tibble(
+    total_cells = nrow(df) * ncol(df),
+    missing_cells = sum(is.na(df)),
+    complete_cells = sum(!is.na(df)),
+    pct_missing = round((missing_cells / total_cells) * 100, 2),
+    pct_complete = round((complete_cells / total_cells) * 100, 2),
+    complete_rows = sum(complete.cases(df)),
+    pct_complete_rows = round((complete_rows / nrow(df)) * 100, 2),
+    missing_rows = nrow(df) - complete_rows,
+    pct_missing_rows = round((missing_rows / nrow(df)) * 100, 2)
+  )
+}
+
+enpe_missing <- map_dfr(enpe_list, missing_stats, .id = "year")
+print(enpe_missing) 
+
+# Visualization of Missing Data
+
+ggplot(enpe_missing, aes(x = year, y = pct_missing)) +
+  geom_col(fill = "red") +
+  geom_text(aes(label = paste0(pct_missing, "%")), vjust = -0.5) +
+  labs(title = "Percentage of Missing Values by SENDA Survey Year",
+       subtitle = "Overall missing data across entire dataset",
+       x = "Survey Year",
+       y = "% Missing") +
+  theme_academic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+```
+
+## Análisis Exploratorio de Datos (EDA)
+
+```{r}
+
+possible_cols <- c("region", "REGION", "reg_cod", "cod_reg", "codigo_region")
+
+enpe_long <- imap_dfr(enpe_list, ~{
+  df <- .x
+  actual_col <- intersect(possible_cols, names(df))[1]
+  
+  if (!is.na(actual_col)) {
+    tibble(
+      year = as.character(.y),
+      codigo_region = as.character(df[[actual_col]])
+    )
+  } else {
+    tibble()
+  }
+})
+
+# 2. Calculate response counts AND percentages WITHIN each year
+enpe_counts <- enpe_long %>%
+  filter(!is.na(codigo_region), codigo_region != "") %>%
+  # Pad region codes to 2 digits (e.g., "1" -> "01", "13" -> "13")
+  mutate(codigo_region = sprintf("%02d", suppressWarnings(as.numeric(codigo_region)))) %>%
+  filter(!is.na(codigo_region)) %>%
+  count(year, codigo_region, name = "n_responses") %>%
+  group_by(year) %>%
+  mutate(
+    total_year_responses = sum(n_responses),
+    pct_responses = (n_responses / total_year_responses) * 100
+  ) %>%
+  ungroup()
+
+# 3. Get region shapefile from chilemapas and standardize codes
+mapa_regiones <- generar_regiones() %>%
+  mutate(codigo_region = sprintf("%02d", as.numeric(codigo_region)))
+
+# 4. Join spatial shapefile with calculated counts/percentages
+mapa_regiones2 <- mapa_regiones %>%
+  left_join(enpe_counts, by = "codigo_region", relationship = "many-to-many") %>%
+  filter(!is.na(year))
+
+# 5. Plot regional response distribution (%) faceted by year
+ggplot(mapa_regiones2) +
+  geom_sf(aes(fill = pct_responses), color = "black", linewidth = 0.2) +
+  scale_fill_distiller(
+    type = "seq",
+    palette = "Blues",
+    name = "% of Year's\nResponses",
+    na.value = "grey80"
+  ) +
+  coord_sf(xlim = c(-76, -66), ylim = c(-56, -17)) + # Keep focus on mainland
+  facet_wrap(~ year, ncol = 6) +
+  theme_academic() +
+  theme(
+    legend.position = "right",
+    strip.text = element_text(size = 9, face = "bold"),
+    panel.spacing = unit(1, "lines"),
+    plot.title = element_text(hjust = 0.5, face = "bold")
+  ) +
+  labs(title = "Annual Distribution of Responses by Region",
+       caption = "Source: SENDA Chile")
+
+```
+
+```{r}
+# Demographics
+
+# Age and Gender
+
+extract_var <- function(df, candidates) {
+  found <- intersect(candidates, names(df))[1]
+  if (!is.na(found)) as.numeric(df[[found]]) else rep(NA_real_, nrow(df))
+}
+
+# Define column mapping priority
+age_cols <- c("edad", "P2", "p2", "q2", "p3")
+sex_cols <- c("sexo", "P1", "p1", "q1", "p2") # p2 was sex in 2013
+
+# Clean and harmonize all years in a single pass
+enpe_demographics <- imap_dfr(enpe_list, ~{
+  df <- .x
+  tibble(
+    year = .y,
+    edad = extract_var(df, age_cols),
+    sexo = extract_var(df, sex_cols)
+  )
+})
+
+# Filter target population (Ages 13-18)
+enpe_clean <- enpe_demographics %>%
+  filter(!is.na(edad), edad >= 13, edad <= 18) %>%
+  mutate(
+    age = round(edad),
+    gender = case_when(
+      sexo == 1 ~ "Male",
+      sexo == 2 ~ "Female",
+      TRUE ~ NA_character_
+    )
+  )
+```
+
+```{r}
+
+# Visualizaciones
+
+enpe_map <- list(
+  "2001" = list(edad = "edad", sexo = "sexo", region = "region", tabaco = "p66a",  alcohol = "p66b",  marihuana = "p66d"),
+  "2003" = list(edad = "edad", sexo = "sexo", region = "region", tabaco = "p59a",  alcohol = "p59b",  marihuana = "p59e"),
+  "2005" = list(edad = "edad", sexo = "sexo", region = "region", tabaco = "p58_a", alcohol = "p58_b", marihuana = "p58_e"),
+  "2007" = list(edad = "p2",   sexo = "p1",   region = "region", tabaco = "p45_a", alcohol = "p45_b", marihuana = "p45_e"),
+  "2009" = list(edad = "edad", sexo = "sexo", region = "region", tabaco = "p_49a", alcohol = "p_49b", marihuana = "p_49e"),
+  "2011" = list(edad = "q2",   sexo = "q1",   region = "com_nom", tabaco = "q18",  alcohol = "q25",   marihuana = "q77"),
+  "2013" = list(edad = "p3",   sexo = "p2",   region = "cod_reg", tabaco = "p8_9", alcohol = "p15",   marihuana = "p36"),
+  "2015" = list(edad = "P2",   sexo = "P1",   region = "region", tabaco = "P7",    alcohol = "P15",   marihuana = "P35"),
+  "2017" = list(edad = "P2",   sexo = "P1",   region = "region", tabaco = "P11",   alcohol = "P17",   marihuana = "P34"),
+  "2019" = list(edad = "p2",   sexo = "p1",   region = "region", tabaco = "p11",   alcohol = "p17",   marihuana = "p34"),
+  "2021" = list(edad = "P2",   sexo = "P1",   region = "region", tabaco = "P11",   alcohol = "P17",   marihuana = "P35"),
+  "2023" = list(edad = "P2",   sexo = "P1",   region = "REGION", tabaco = "P11",  alcohol = "P17",   marihuana = "P35")
+)
+
+# Helper: preserves numeric or character cleanly depending on needs
+get_raw_vector <- function(df, year_str, var_key, as_num = FALSE) {
+  col_name <- enpe_map[[year_str]][[var_key]]
+  target_col <- NULL
+  
+  if (!is.null(col_name) && col_name %in% names(df)) {
+    target_col <- col_name
+  } else if (!is.null(col_name)) {
+    col_match <- names(df)[tolower(names(df)) == tolower(col_name)][1]
+    if (!is.na(col_match)) target_col <- col_match
+  }
+  
+  if (is.null(target_col)) {
+    return(if (as_num) rep(NA_real_, nrow(df)) else rep(NA_character_, nrow(df)))
+  }
+  
+  vec <- df[[target_col]]
+  if (as_num) suppressWarnings(as.numeric(as.character(vec))) else as.character(vec)
+}
+
+# 2. Extract demographics & region for ages 13–18
+enpe_clean <- map(names(enpe_list), function(yr) {
+  df <- enpe_list[[yr]]
+  
+  tibble(
+    year       = as.integer(yr),
+    edad       = get_raw_vector(df, yr, "edad", as_num = TRUE),
+    sexo       = get_raw_vector(df, yr, "sexo", as_num = TRUE),
+    region_raw = get_raw_vector(df, yr, "region", as_num = FALSE)
+  )
+}) %>%
+  list_rbind() %>%
+  filter(!is.na(edad), edad >= 13, edad <= 18) %>%
+  mutate(
+    age = round(edad),
+    gender = case_when(
+      sexo == 1 ~ "Male",
+      sexo == 2 ~ "Female",
+      TRUE ~ NA_character_
+    ),
+    region_clean = str_squish(as.character(region_raw))
+  ) %>%
+  filter(!is.na(gender), !is.na(region_clean), region_clean != "")
+
+# 3. Compute mean age per gender/year and most frequent (modal) region per year
+age_means <- enpe_clean %>%
+  group_by(year, gender) %>%
+  summarise(
+    mean_age = mean(age, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+top_region_year <- enpe_clean %>%
+  count(year, region_clean, name = "n_reg") %>%
+  group_by(year) %>%
+  slice_max(order_by = n_reg, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(mode_label = paste0("Top reg: ", region_clean))
+
+# 4. Boxplot of Age by Gender with Mean Point & Most Frequent Region Label
+ggplot(enpe_clean, aes(x = gender, y = age, fill = gender)) +
+  geom_boxplot(width = 0.55, alpha = 0.75, outlier.alpha = 0.25, color = "grey25") +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 2.6,
+    fill = "white",
+    color = "black"
+  ) +
+  geom_text(
+    data = age_means,
+    aes(x = gender, y = mean_age, label = sprintf("%.2f", mean_age)),
+    vjust = -0.8,
+    size = 2.8,
+    fontface = "bold",
+    color = "black"
+  ) +
+  geom_label(
+    data = top_region_year,
+    aes(x = 1.5, y = 18.6, label = mode_label),
+    inherit.aes = FALSE,
+    size = 2.6,
+    fill = "grey96",
+    color = "grey20",
+    label.padding = unit(0.18, "lines")
+  ) +
+  facet_wrap(~ year, ncol = 4) +
+  scale_fill_manual(values = c("Male" = "#2b6cb0", "Female" = "#d53f8c")) +
+  scale_y_continuous(breaks = 13:18, limits = c(12.5, 19.3)) +
+  labs(
+    title = "Age Distribution by Gender Across Survey Waves (Ages 13–18)",
+    subtitle = "Region 13 = Santiago Metropolitan Area | badges show most frequent region",
+    x = "Gender",
+    y = "Age (Years)"
+  ) +
+  theme_academic() +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold", size = 10)
+  )
+
+```
+
+```{r}
+# Extend your existing map to include region
+
+# Helper to pull numeric columns safely
+get_num_col <- function(df, year_str, var_key) {
+  col_name <- enpe_map[[year_str]][[var_key]]
+  if (is.null(col_name)) return(rep(NA_real_, nrow(df)))
+  if (col_name %in% names(df)) return(as.numeric(df[[col_name]]))
+  match_idx <- match(tolower(col_name), tolower(names(df)))
+  if (!is.na(match_idx)) return(as.numeric(df[[match_idx]]))
+  rep(NA_real_, nrow(df))
+}
+
+# Helper to pull character/region columns safely
+get_chr_col <- function(df, year_str, var_key) {
+  col_name <- enpe_map[[year_str]][[var_key]]
+  if (is.null(col_name)) return(rep(NA_character_, nrow(df)))
+  if (col_name %in% names(df)) return(as.character(df[[col_name]]))
+  match_idx <- match(tolower(col_name), tolower(names(df)))
+  if (!is.na(match_idx)) return(as.character(df[[match_idx]]))
+  rep(NA_character_, nrow(df))
+}
+
+# 1. Extract and filter target sample (Ages 13–18)
+enpe_age_region <- map(names(enpe_list), function(yr) {
+  df <- enpe_list[[yr]]
+  tibble(
+    year   = as.integer(yr),
+    edad   = get_num_col(df, yr, "edad"),
+    sexo   = get_num_col(df, yr, "sexo"),
+    region = get_chr_col(df, yr, "region")
+  )
+}) %>%
+  list_rbind() %>%
+  filter(!is.na(edad), edad >= 13, edad <= 18) %>%
+  mutate(
+    age = round(edad),
+    gender = case_when(
+      sexo == 1 ~ "Male",
+      sexo == 2 ~ "Female",
+      TRUE ~ NA_character_
+    ),
+    region_clean = na_if(str_trim(region), "")
+  ) %>%
+  filter(!is.na(gender))
+
+# 2. Compute mean age (by year & gender) and most frequent region (by year)
+mean_age_by_group <- enpe_age_region %>%
+  group_by(year, gender) %>%
+  summarise(mean_age = mean(age, na.rm = TRUE), .groups = "drop")
+
+top_region_by_year <- enpe_age_region %>%
+  filter(!is.na(region_clean)) %>%
+  count(year, region_clean, name = "n") %>%
+  group_by(year) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(
+    top_label = paste0("Top reg: ", region_clean),
+    x_pos = 1.5,
+    y_pos = 18.4
+  )
+
+# 3. Plot Boxplot of Age by Gender with Mean & Top Region Annotation
+ggplot(enpe_age_region, aes(x = gender, y = age, fill = gender)) +
+  geom_boxplot(width = 0.55, alpha = 0.75, outlier.alpha = 0.25) +
+  geom_point(
+    data = mean_age_by_group,
+    aes(x = gender, y = mean_age),
+    shape = 23, size = 2.8, fill = "white", color = "black", stroke = 0.9
+  ) +
+  geom_text(
+    data = mean_age_by_group,
+    aes(x = gender, y = mean_age, label = sprintf("%.1f", mean_age)),
+    vjust = -0.8, size = 2.7, fontface = "bold"
+  ) +
+  geom_label(
+    data = top_region_by_year,
+    aes(x = x_pos, y = y_pos, label = top_label),
+    inherit.aes = FALSE,
+    size = 2.5, label.padding = unit(0.15, "lines"), fill = "grey97"
+  ) +
+  facet_wrap(~ year, ncol = 4) +
+  scale_fill_manual(values = c("Male" = "#2B5C8F", "Female" = "#C96A8B")) +
+  scale_y_continuous(breaks = 13:18, limits = c(12.5, 19.2)) +
+  labs(
+    title = "Age Distribution by Gender Across Survey Waves (Ages 13–18)",
+    subtitle = "Boxplots show median & IQR; white diamonds and labels show mean age; Region 13 = Santiago",
+    x = NULL,
+    y = "Age (Years)"
+  ) +
+  theme_academic() +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold", size = 10)
+  )
+
+```
+
+
+
+```{r}
+
+# Safe extraction helper using the dictionary
+get_col_data <- function(df, year_str, var_key) {
+  col_name <- enpe_map[[year_str]][[var_key]]
+  if (!is.null(col_name) && col_name %in% names(df)) {
+    return(as.numeric(df[[col_name]]))
+  } else {
+    # Case-insensitive fallback
+    col_match <- names(df)[tolower(names(df)) == tolower(col_name)][1]
+    if (!is.na(col_match)) return(as.numeric(df[[col_match]]))
+    return(rep(NA_real_, nrow(df)))
+  }
+}
+
+# ------------------------------------------------------------------------------
+# 2. Extract Data cleanly (Warning-free binding)
+# ------------------------------------------------------------------------------
+substance_data <- map(names(enpe_list), function(yr) {
+  df <- enpe_list[[yr]]
+  
+  tibble(
+    year      = as.integer(yr),
+    raw_edad  = get_col_data(df, yr, "edad"),
+    raw_sexo  = get_col_data(df, yr, "sexo"),
+    raw_tab   = get_col_data(df, yr, "tabaco"),
+    raw_alc   = get_col_data(df, yr, "alcohol"),
+    raw_mar   = get_col_data(df, yr, "marihuana")
+  )
+}) %>% 
+  list_rbind()
+
+# ------------------------------------------------------------------------------
+# 3. Recode Values: 1 = Yes, 2 = No, (8, 9, 99, >2) = NA
+# ------------------------------------------------------------------------------
+substance_clean <- substance_data %>%
+  filter(!is.na(raw_edad), raw_edad >= 13, raw_edad <= 18) %>%
+  mutate(
+    age    = round(raw_edad),
+    gender = case_when(
+      raw_sexo == 1 ~ "Male",
+      raw_sexo == 2 ~ "Female",
+      TRUE ~ NA_character_
+    ),
+    # Recode strictly: 1 -> 1 (Yes), 2 or 0 -> 0 (No), non-responses -> NA
+    tabaco    = case_when(raw_tab == 1 ~ 1, raw_tab %in% c(2, 0) ~ 0, TRUE ~ NA_real_),
+    alcohol   = case_when(raw_alc == 1 ~ 1, raw_alc %in% c(2, 0) ~ 0, TRUE ~ NA_real_),
+    marihuana = case_when(raw_mar == 1 ~ 1, raw_mar %in% c(2, 0) ~ 0, TRUE ~ NA_real_)
+  )
+
+# Verify clean recoding per wave
+substance_clean %>%
+  group_by(year) %>%
+  summarise(
+    tabaco_pct     = round(mean(tabaco, na.rm = TRUE) * 100, 1),
+    alcohol_pct    = round(mean(alcohol, na.rm = TRUE) * 100, 1),
+    marihuana_pct  = round(mean(marihuana, na.rm = TRUE) * 100, 1)
+  )
+```
+
+```{r}
+
+# Visualizaciones
+
+substance_long <- substance_clean %>%
+  pivot_longer(
+    cols = c(tabaco, alcohol, marihuana),
+    names_to = "substance",
+    values_to = "ever_used"
+  ) %>%
+  filter(!is.na(ever_used)) %>%
+  mutate(
+    substance = case_when(
+      substance == "tabaco"    ~ "Tobacco / Cigarettes",
+      substance == "alcohol"   ~ "Alcohol",
+      substance == "marihuana" ~ "Marijuana"
+    )
+  )
+
+# ------------------------------------------------------------------------------
+# GRAPH 1: General Overall Trend (Ages 13–18 Combined)
+# ------------------------------------------------------------------------------
+summary_overall <- substance_long %>%
+  group_by(year, substance) %>%
+  summarise(
+    prop_yes = mean(ever_used),
+    n_valid  = n(),
+    .groups  = "drop"
+  )
+
+p_overall <- ggplot(summary_overall, aes(x = year, y = prop_yes, color = substance)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1)) +
+  scale_color_manual(values = c(
+    "Alcohol"              = "#1f77b4", 
+    "Tobacco / Cigarettes" = "#e377c2", 
+    "Marijuana"            = "#2ca02c"
+  )) +
+  labs(
+    title = "Lifetime Substance Use Among Chilean Youth (Ages 13–18)",
+    subtitle = "Percentage reporting 'Have tried at least once in life'",
+    x = "Survey Year",
+    y = "% Reporting Tried",
+    color = "Substance"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "bottom"
+  )
+
+# Display Graph 1
+print(p_overall)
+
+# ------------------------------------------------------------------------------
+# GRAPH 2: Trend Separated by Gender
+# ------------------------------------------------------------------------------
+summary_gender <- substance_long %>%
+  filter(!is.na(gender)) %>%
+  group_by(year, gender, substance) %>%
+  summarise(
+    prop_yes = mean(ever_used),
+    n_valid  = n(),
+    .groups  = "drop"
+  )
+
+p_gender <- ggplot(summary_gender, aes(x = year, y = prop_yes, color = substance)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  facet_wrap(~ gender, ncol = 2) +
+  scale_y_continuous(labels = scales::percent_format(), limits = c(0, 1)) +
+  scale_color_manual(values = c(
+    "Alcohol"              = "#1f77b4", 
+    "Tobacco / Cigarettes" = "#e377c2", 
+    "Marijuana"            = "#2ca02c"
+  )) +
+  labs(
+    title = "Lifetime Substance Use Among Chilean Youth by Gender",
+    subtitle = "Percentage reporting 'Have tried at least once in life' (Ages 13–18)",
+    x = "Survey Year",
+    y = "% Reporting Tried",
+    color = "Substance"
+  ) +
+  theme_academic() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold", size = 11)
+  )
+
+print(p_gender)
+
+```
+
+```{r}
+
+enpe_map <- list(
+  "2001" = list(edad = "edad", sexo = "sexo", atentos_colegio = "p11"),
+  "2003" = list(edad = "edad", sexo = "sexo", atentos_colegio = "p9"),
+  "2005" = list(edad = "edad", sexo = "sexo", atentos_colegio = "p7"),
+  "2007" = list(edad = "edad", sexo = "sexo", atentos_colegio = "p7"),
+  "2009" = list(edad = "edad", sexo = "p_1",  atentos_colegio = "p_8"),
+  "2011" = list(edad = "q2",   sexo = "q1",   atentos_colegio = "q6"),
+  "2013" = list(edad = "p3",   sexo = "p2",   atentos_colegio = "p6"),
+  "2015" = list(edad = "P2",   sexo = "P1",   atentos_colegio = "P4"),
+  "2017" = list(edad = "P2",   sexo = "P1",   atentos_colegio = "P5"),
+  "2019" = list(edad = "p2",   sexo = "p1",   atentos_colegio = "p5"),
+  "2021" = list(edad = "P2",   sexo = "P1",   atentos_colegio = "P5"),
+  "2023" = list(edad = "P2",   sexo = "P1",   atentos_colegio = "P5")
+)
+
+enpe_clean <- map(names(enpe_list), function(yr) {
+  df <- enpe_list[[yr]]
+  
+  edad_vec    <- get_col_vector(df, yr, "edad")
+  sexo_vec    <- get_col_vector(df, yr, "sexo")
+  atentos_vec <- get_col_vector(df, yr, "atentos_colegio")
+  
+  tibble(
+    year            = as.integer(yr),
+    edad            = edad_vec,
+    sexo            = sexo_vec,
+    atentos_colegio = atentos_vec
+  )
+}) %>%
+  list_rbind() %>%
+  # Filter target population (Ages 13–18 and valid response codes 1:4)
+  filter(
+    !is.na(edad), edad >= 13, edad <= 18,
+    atentos_colegio %in% c(1, 2, 3, 4)
+  ) %>%
+  mutate(
+    age = round(edad),
+    gender = case_when(
+      sexo == 1 ~ "Male",
+      sexo == 2 ~ "Female",
+      TRUE ~ NA_character_
+    ),
+    atentos_label = case_when(
+      atentos_colegio == 1 ~ "A lot",
+      atentos_colegio == 2 ~ "Quite",
+      atentos_colegio == 3 ~ "Little",
+      atentos_colegio == 4 ~ "Nothing"
+    ),
+    atentos_label = factor(atentos_label, levels = c("A lot", "Quite", "Little", "Nothing"))
+  )
+
+atentos_counts_pct <- enpe_clean %>%
+  count(year, atentos_label) %>%
+  group_by(year) %>%
+  mutate(pct = (n / sum(n)) * 100) %>%
+  ungroup()
+
+# Plot temporal trends across survey waves
+ggplot(atentos_counts_pct, aes(x = factor(year), y = pct, fill = atentos_label)) +
+  geom_col(position = "fill", width = 0.7, alpha = 0.85) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_fill_viridis_d(option = "mako", name = "Attention Level") +
+  labs(
+    title = "Perceived Attention at School: Ages 13–18",
+    subtitle = "Proportion of responses by survey wave (2001–2023)",
+    x = "Survey Year",
+    y = "Percentage"
+  ) +
+  theme_academic() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+```
+
+```{r}
+
+library(stringi)
+
+# 1. Santiago Metropolitan Region Reference Lookup
+santiago_ref <- codigos_territoriales %>%
+  filter(codigo_region == "13") %>%
+  mutate(
+    codigo_comuna = sprintf("%05d", as.numeric(codigo_comuna)),
+    comuna_clean  = toupper(stri_trans_general(nombre_comuna, "Latin-ASCII"))
+  )
+
+# 2. Extract and Standardize across all 12 years
+schools_data <- imap_dfr(enpe_list, ~{
+  yr <- as.character(.y)
+  df <- .x
+  
+  # Fetch school ID and comuna column based on audit
+  sch_col <- if ("IDCOLEGIO" %in% names(df)) "IDCOLEGIO" else "idcolegio"
+  
+  com_col <- case_when(
+    yr == "2005" ~ "comuna",
+    yr == "2007" ~ "com_col",
+    yr == "2009" ~ "ncomuna",
+    yr == "2011" ~ "com_nom",
+    yr == "2013" ~ "nom_com_rbd",
+    yr == "2017" ~ "comuna_nom",
+    yr %in% c("2019", "2021", "2023") ~ names(df)[grep("codigo_comuna|codigo_com", names(df), ignore.case = TRUE)][1],
+    TRUE ~ "comuna"
+  )
+  
+  tibble(
+    year       = yr,
+    raw_school = as.character(df[[sch_col]]),
+    raw_comuna = as.character(df[[com_col]])
+  )
+})
+
+# 3. Handle Special Year Encodings
+schools_santiago <- schools_data %>%
+  filter(!is.na(raw_school), raw_school != "", !is.na(raw_comuna), raw_comuna != "") %>%
+  mutate(
+    comuna_text = toupper(stri_trans_general(trimws(raw_comuna), "Latin-ASCII")),
+    comuna_num  = suppressWarnings(as.numeric(raw_comuna)),
+    
+    codigo_comuna = case_when(
+      # 2007 Pattern: Codes starting with "13" (e.g. 13101, 13102, 13201)
+      year == "2007" & startsWith(as.character(comuna_num), "13") ~ sprintf("%05d", comuna_num),
+      
+      # Standard 5-digit CUT Code (13101 to 13605)
+      !is.na(comuna_num) & comuna_num >= 13101 & comuna_num <= 13605 ~ sprintf("%05d", comuna_num),
+      
+      # 4-Digit CUT Code without leading zero
+      !is.na(comuna_num) & nchar(as.character(comuna_num)) == 4 & startsWith(as.character(comuna_num), "13") ~ sprintf("%05d", comuna_num),
+
+      # Text Match (e.g. "SANTIAGO", "PROVIDENCIA")
+      comuna_text %in% santiago_ref$comuna_clean ~ 
+        santiago_ref$codigo_comuna[match(comuna_text, santiago_ref$comuna_clean)],
+      
+      # 2005 Internal Range Mapping for Region 13
+      year == "2005" & comuna_num >= 49 & comuna_num <= 84 ~ sprintf("13%03d", comuna_num - 48),
+
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(codigo_comuna)) %>%
+  group_by(year, codigo_comuna) %>%
+  summarise(n_schools = n_distinct(raw_school), .groups = "drop")
+
+# 4. Spatial Map Construction
+santiago_map <- st_as_sf(mapa_comunas) %>%
+  filter(codigo_region == "13") %>%
+  mutate(codigo_comuna = sprintf("%05d", as.numeric(codigo_comuna)))
+
+santiago_schools_spatial <- santiago_map %>%
+  inner_join(schools_santiago, by = "codigo_comuna", relationship = "many-to-many") %>%
+  st_as_sf()
+
+# 5. Plot Facet Map
+ggplot(santiago_schools_spatial) +
+  geom_sf(aes(fill = n_schools), color = "white", linewidth = 0.2) +
+  scale_fill_distiller(
+    palette = "Blues",
+    name = "Number of\nSchools",
+    na.value = "grey90"
+  ) +
+  facet_wrap(~ year, ncol = 4) +
+  coord_sf(xlim = c(-70.9, -70.4), ylim = c(-33.7, -33.2)) +
+  labs(
+    title = "Number of Surveyed Schools per Comuna in Santiago",
+    subtitle = "2001 - 2023"
+  ) +
+  theme_academic() +
+  theme(
+    strip.text = element_text(size = 9, face = "bold"),
+    legend.position = "right",
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+```
+
+```{r}
+
+prevention_cols <- imap_dfr(enpe_list, ~{
+  df <- .x
+  cols <- names(df)
+  
+  # Removed trailing pipe from regex pattern
+  match_col <- cols[grep("prevenir|drogas|charlas|talleres", cols, ignore.case = TRUE)][1] %||% "NONE"
+  
+  tibble(
+    year = as.character(.y),
+    prevention_col = match_col
+  )
+})
+
+# 2. Extract responses with case-insensitive column lookup
+prevention_data <- imap_dfr(enpe_list, ~{
+  yr <- as.character(.y)
+  df <- .x
+  
+  # Map variables per year
+  target_var <- case_when(
+    yr == "2013" ~ "p86",
+    yr == "2015" ~ "P83",
+    yr == "2017" ~ "P80",
+    yr == "2023" ~ "P83",
+    yr == "2021" ~ "P81",
+    yr == "2019" ~ "P80",
+    TRUE ~ names(df)[grep("prevenir|drogas|charlas|talleres", names(df), ignore.case = TRUE)][1]
+  )
+  
+  # Case-insensitive column match
+  match_col <- names(df)[tolower(names(df)) == tolower(target_var)][1]
+  
+  if (!is.na(match_col)) {
+    tibble(
+      year     = yr,
+      response = as.character(df[[match_col]])
+    )
+  } else {
+    tibble()
+  }
+})
+
+# 3. Clean and recode participation categories
+prevention_clean <- prevention_data %>%
+  filter(!is.na(response), response != "", !response %in% c("88", "99", "9", "8", "No sabe", "No responde")) %>%
+  mutate(
+    resp_clean = toupper(stri_trans_general(trimws(response), "Latin-ASCII")),
+    
+    participation = case_when(
+      resp_clean %in% c("2", "3", "SI", "SI, A VECES", "SI, SIEMPRE") ~ "Participated",
+      resp_clean %in% c("1", "NO", "NUNCA") ~ "Did Not Participate",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(participation))
+
+# 4. Aggregate percentages
+prevention_summary <- prevention_clean %>%
+  group_by(year, participation) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  mutate(percentage = count / sum(count))
+
+# 5. Plot Stacked Bar Chart
+ggplot(prevention_summary, aes(x = year, y = percentage, fill = participation)) +
+  geom_col(position = "fill", width = 0.65) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", percentage * 100)),
+    position = position_fill(vjust = 0.5),
+    color = "white",
+    fontface = "bold",
+    size = 3.5
+  ) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_fill_manual(
+    values = c("Participated" = "#2E86AB", "Did Not Participate" = "#A23B72"),
+    name = "Response"
+  ) +
+  labs(
+    title = "Participation in School Drug Prevention Activities",
+    subtitle = "Percentage of students reporting participation in workshops/talks by survey wave",
+    x = "Survey Year",
+    y = "Percentage of Responses"
+  ) +
+  theme_academic() +
+  theme(
+    legend.position = "top",
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, color = "gray30"),
+    panel.grid.major.x = element_blank(),
+    axis.text.x = element_text(face = "bold")
+  )
+
+
+```
+
+```{r}
+
+cohabitation_cols <- imap_dfr(enpe_list, ~{
+  df <- .x
+  cols <- names(df)
+  
+  match_col <- cols[grep("vives|convive|hogar|padre|madre", cols, ignore.case = TRUE)][1] %||% "NONE"
+  
+  tibble(
+    year = as.character(.y),
+    cohabitation_col = match_col
+  )
+})
+
+# 2. Extract cohabitation data across years
+cohabitation_data <- imap_dfr(enpe_list, ~{
+  yr <- as.character(.y)
+  df <- .x
+  
+  target_var <- case_when(
+    yr == "2001" ~ "p7",
+    yr == "2005" ~ "p5",
+    yr == "2009" ~ "p_6",
+    yr == "2023" ~ "P78", # Adjust target column if needed based on audit
+    yr == "2015" ~ "P75",
+    yr == "2019" ~ "P73",
+    TRUE ~ names(df)[grep("vives|convive|hogar", names(df), ignore.case = TRUE)][1]
+  )
+  
+  match_col <- names(df)[tolower(names(df)) == tolower(target_var)][1]
+  
+  if (!is.na(match_col)) {
+    tibble(
+      year     = yr,
+      response = as.character(df[[match_col]])
+    )
+  } else {
+    tibble()
+  }
+})
+
+# 3. Clean and map all 8 specific response options
+cohabitation_clean <- cohabitation_data %>%
+  filter(!is.na(response), response != "", !response %in% c("88", "99", "9", "No sabe", "No responde")) %>%
+  mutate(
+    resp_clean = toupper(stri_trans_general(trimws(response), "Latin-ASCII")),
+    
+    household_type = case_when(
+      resp_clean %in% c("1", "PADRE Y MADRE") ~ "Both Parents",
+      resp_clean %in% c("2", "PADRE Y SU PAREJA") ~ "Father & Partner",
+      resp_clean %in% c("3", "MADRE Y SU PAREJA") ~ "Mother & Partner",
+      resp_clean %in% c("4", "SOLO CON EL PADRE", "SOLO PADRE") ~ "Single Father",
+      resp_clean %in% c("5", "SOLO CON LA MADRE", "SOLO MADRE") ~ "Single Mother",
+      resp_clean %in% c("6", "SOLO CON HERMANA(S) O HERMANO(S)", "HERMANOS") ~ "Siblings Only",
+      resp_clean %in% c("7", "SOLO CON ABUELO(S) O ABUELA(S)", "ABUELOS") ~ "Grandparents Only",
+      resp_clean %in% c("8", "OTRO ADULTO RESPONSABLE", "OTRO ADULTO") ~ "Other Responsible Adult",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(household_type))
+
+# 4. Calculate Proportions per Wave
+cohabitation_summary <- cohabitation_clean %>%
+  group_by(year, household_type) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  mutate(percentage = count / sum(count))
+
+# Order factor levels logically for stacking (largest groups at the bottom)
+cohabitation_summary$household_type <- factor(
+  cohabitation_summary$household_type,
+  levels = c(
+    "Other Responsible Adult",
+    "Siblings Only",
+    "Grandparents Only",
+    "Father & Partner",
+    "Mother & Partner",
+    "Single Father",
+    "Single Mother",
+    "Both Parents"
+  )
+)
+
+# 5. Plot Stacked Bar Chart
+ggplot(cohabitation_summary, aes(x = year, y = percentage, fill = household_type)) +
+  geom_col(position = "fill", width = 0.65) +
+  geom_text(
+    aes(label = if_else(percentage >= 0.04, sprintf("%.1f%%", percentage * 100), "")),
+    position = position_fill(vjust = 0.5),
+    color = "white",
+    fontface = "bold",
+    size = 2.8
+  ) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_fill_brewer(palette = "Set3", name = "Household Living Arrangement") +
+  labs(
+    title = "Student Household Living Arrangements Across Survey Waves",
+    subtitle = "Percentage breakdown of who students currently live with",
+    x = "Survey Year",
+    y = "Percentage of Responses"
+  ) +
+  theme_academic() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, color = "gray30"),
+    panel.grid.major.x = element_blank(),
+    axis.text.x = element_text(face = "bold")
+  )
+
+```
+
+## Mining for Model Development
+
+```{r}
+
+enpe_paths <- list(
+  "2001" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2001/Base de datos ENPE 2001 (PG).dta',
+  "2003" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2003/Base de datos ENPE 2003 (PG).dta',
+  "2005" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2005/Base de datos ENPE 2005 (PG).dta',
+  "2007" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2007/Base de datos ENPE 2007 (PG).dta',
+  "2009" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2009/Base de datos ENPE 2009 (PG).dta',
+  "2011" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2011/Base de datos ENPE 2011 (PG).dta',
+  "2013" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDNacionalesENPE/ENPE 2013/Base de datos ENPE 2013 (PG).dta',
+  "2015" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDENPE2015/BASE DE DATOS ENPE 2015 CON IDCOLEGIO.dta',
+  "2017" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BDENPE2017/baseENPE2017.dta',
+  "2019" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/ENPE 2019/baseENPE2019confexp.dta',
+  "2021" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/Base-publico-general-ENPE-2021/baseENPE2021confexp.dta',
+  "2023" = '/Users/andresdavila/Desktop/COLLEGE/CAPSTONE:THESIS/BASE-PUBLICO-GENERAL-ENPE-2023/baseENPE2023confexp.dta'
+)
+
+enpe_list <- imap(enpe_paths, function(path, yr) {
+  if (!file.exists(path)) {
+    warning(paste("File missing at:", path))
+    return(NULL)
+  }
+  
+  # Try standard read first, fallback to latin1 if encoding fails
+  df <- tryCatch({
+    read_dta(path)
+  }, error = function(e) {
+    message(paste("Standard read failed for", yr, "- retrying with latin1 encoding..."))
+    tryCatch({
+      read_dta(path, encoding = "latin1")
+    }, error = function(e2) {
+      message(paste("Failed completely for", yr, ":", e2$message))
+      NULL
+    })
+  })
+  
+  return(df)
+})
+
+# Verify that all 12 waves loaded successfully
+map_dbl(enpe_list, ~ if(is.null(.x)) NA_real_ else nrow(.x))
+
+library(stringi)
+
+# Create the full crosswalk dictionary across all loaded waves
+enpe_crosswalk_raw <- imap_dfr(enpe_list, ~{
+  df <- .x
+  yr <- as.character(.y)
+  
+  if (is.null(df)) return(NULL)
+  
+  tibble(
+    year = yr,
+    col_name = names(df),
+    raw_label = map_chr(df, ~{
+      lbl <- attr(.x, "label")
+      if (is.null(lbl)) return(NA_character_)
+      paste(lbl, collapse = " - ")
+    })
+  ) %>%
+    mutate(
+      clean_text = if_else(!is.na(raw_label), raw_label, col_name) %>%
+        tolower() %>%
+        stri_trans_general("Latin-ASCII") %>%
+        str_replace_all("[[:punct:]]", " ") %>%
+        str_squish()
+    )
+})
+
+```
+```{r}
+map_2001 <- list(
+  # Demographics 
+  sex = "sexo",
+  age = "edad",
+  school = "curso",
+  school_type = "tc",
+  region = "region",
+  religion = "p82",
+  factor_rep = "factor",
+  # Family Environment
+  living_sit = "p7",
+  atentos = "p11",
+  rel_padre = "p24",
+  rel_madre = "p23",
+  parents_re = "p29",
+  reaction_drink_p = "p17",
+  reaction_drink_m = "p18",
+  reaction_mari_p = "p19",
+  reaction_mari_m = "p20",
+  # School Environment
+  performance = "p34",
+  skipped = "p42",
+  drugs_in_school = "p46",
+  drugs_around_sch = "p47",
+  grades = "p39",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "p61a",
+  friends_alc = "p62",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "p58",
+  fri_reaction_d = "p59",
+  frequent_hangout = "p54",
+  # Substance Use & Perception
+  tried_alc = "p66b",
+  tried_mari = "p66d",
+  tried_tob = "p66a",
+  tried_coca = "p66f",
+  tried_other = "p66k",
+  freq_use_alc = "p70b",
+  freq_use_mari = "p70c",
+  freq_use_tob = "p70a",
+  find_level_mari = "p74a",
+  find_level_coca = "p74c",
+  find_level_other = "p74d",
+  risk_per_alc = "p73b",
+  risk_per_tob = "p73a",
+  risk_per_mari = "p73c",
+  risk_per_coca = "p73d"
+)
+
+map_2003 <- list(
+  # Demographics 
+  sex = "sexo",
+  age = "edad",
+  school = "curso",
+  school_type = "tipocole",
+  region = "region",
+  religion = "p91",
+  factor_rep = "exp",
+  # Family Environment
+  living_sit = "p5",
+  atentos = "p9",
+  rel_padre = "p19",
+  rel_madre = "p20",
+  parents_re = "p21",
+  reaction_drink_p = "p15",
+  reaction_drink_m = "p16",
+  reaction_mari_p = "p17",
+  reaction_mari_m = "p18",
+  # School Environment
+  performance = "p27",
+  skipped = "p34",
+  drugs_in_school = "p38",
+  drugs_around_sch = "p39",
+  grades = "p31",
+  # Peer & Social Circles
+  close_friends_amt = "p44",
+  friends_m = "p56",
+  friends_alc = "p55",
+  friends_coca = "p58",
+  friends_other_drugs = "p57",
+  fri_reaction_m = "p49",
+  fri_reaction_d = "p50",
+  frequent_hangout = "p46",
+  # Substance Use & Perception
+  tried_alc = "p59b",
+  tried_mari = "p59e",
+  tried_tob = "p59a",
+  tried_coca = "p59g",
+  tried_other = c("p59c","p59d", "p59h", "p59i", "p59j", "p59k", "p59l", "p59m", "p59n"),
+  freq_use_alc = "p67",
+  freq_use_mari = "p70",
+  freq_use_tob = "p66",
+  find_level_mari = "p80a",
+  find_level_coca = "p80b",
+  find_level_other = c("p80c", "p80d"),
+  risk_per_alc = "p79b",
+  risk_per_tob = "p79a",
+  risk_per_mari = "p79d",
+  risk_per_coca = "p73f"
+)
+
+map_2005 <- list(
+  # Demographics 
+  sex = "sexo",
+  age = "edad",
+  school = "curso",
+  school_type = "depe",
+  region = "region",
+  religion = "p104",
+  factor_rep = "factor",
+  # Family Environment
+  living_sit = "p5",
+  atentos = "p7",
+  rel_padre = "p14",
+  rel_madre = "p15",
+  parents_re = "p16",
+  reaction_drink_p = "p10",
+  reaction_drink_m = "p11",
+  reaction_mari_p = "p12",
+  reaction_mari_m = "p13",
+  # School Environment
+  performance = "p25",
+  skipped = "p31",
+  drugs_in_school = "p37",
+  drugs_around_sch = "p38",
+  grades = "p29",
+  # Peer & Social Circles
+  close_friends_amt = "p44",
+  friends_m = "p57",
+  friends_alc = "p56",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "p49",
+  fri_reaction_d = "p50",
+  frequent_hangout = "p46",
+  # Substance Use & Perception
+  tried_alc = "p58_b",
+  tried_mari = "p58_e",
+  tried_tob = "p58_a",
+  tried_coca = "p58_g",
+  tried_other = c("p58_c", "p58_d", "p58_f", "p58_g", "p58_h", "p58_i", "p58_j", "p58_k", "p58_l", "p58_m", "p58_n"),
+  freq_use_alc = "p68",
+  freq_use_mari = "p64_a",
+  freq_use_tob = "p63",
+  find_level_mari = "p87_a",
+  find_level_coca = "p87_b",
+  find_level_other = "p87_d",
+  risk_per_alc = "p86_c",
+  risk_per_tob = "p86_a",
+  risk_per_mari = "p86_f",
+  risk_per_coca = "p86_h"
+)
+
+map_2007 <- list(
+  # Demographics 
+  sex = "p1",
+  age = "p2",
+  school = "p3",
+  school_type = "p96",
+  region = "region",
+  religion = "p82",
+  factor_rep = "factor",
+  # Family Environment
+  living_sit = "p5",
+  atentos = "p7",
+  rel_padre = "p13",
+  rel_madre = "p14",
+  parents_re = "p15",
+  reaction_drink_p = "p9",
+  reaction_drink_m = "p10",
+  reaction_mari_p = "p11",
+  reaction_mari_m = "p12",
+  # School Environment
+  performance = "p22",
+  skipped = "p24",
+  drugs_in_school = "p29",
+  drugs_around_sch = "p30",
+  grades = "p25",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "p43",
+  friends_alc = "p42",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "p40",
+  fri_reaction_d = "p41",
+  frequent_hangout = "p37",
+  # Substance Use & Perception
+  tried_alc = "p45_b",
+  tried_mari = "p45_e",
+  tried_tob = "p45_a",
+  tried_coca = "p45_g",
+  tried_other = c("p45_c", "p45_d", "p45_f", "p45_h", "p45_i", "p45_j", "p45_k", "p45_l", "p45_m", "p45_n"),
+  freq_use_alc = "p50",
+  freq_use_mari = "p64",
+  freq_use_tob = "p49",
+  find_level_mari = "p75_1",
+  find_level_coca = "p82_b",
+  find_level_other = "p82_c",
+  risk_per_alc = "p63_c",
+  risk_per_tob = "p63_a",
+  risk_per_mari = "p85_b",
+  risk_per_coca = "p85_d"
+)
+
+map_2009 <- list(
+  # Demographics 
+  sex = "sexo",
+  age = "edad",
+  school = "curso",
+  school_type = "dependencia",
+  region = "region",
+  religion = "p_110",
+  factor_rep = "factor_f",
+  # Family Environment
+  living_sit = "p_6",
+  atentos = "p_8",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "p_10",
+  reaction_drink_m = "p_11",
+  reaction_mari_p = "p_12",
+  reaction_mari_m = "p_13",
+  # School Environment
+  performance = "p_23",
+  skipped = "p_25",
+  drugs_in_school = "p_32",
+  drugs_around_sch = "p_33",
+  grades = "p_26",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "p_46",
+  friends_alc = "p_47",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "p_44",
+  fri_reaction_d = "p_45",
+  frequent_hangout = "p_40",
+  # Substance Use & Perception
+  tried_alc = "p_49b",
+  tried_mari = "p_49e",
+  tried_tob = "p_49a",
+  tried_coca = "p_49f",
+  tried_other = c("p_49c", "p_49d", "p_49g", "p_49h", "p_49i", "p_49j", "p_49k", "p_49l", "p_49m", "p_49n"),
+  freq_use_alc = "p_54",
+  freq_use_mari = "p_67",
+  freq_use_tob = "p_53",
+  find_level_mari = "p_84a",
+  find_level_coca = "p_84b",
+  find_level_other = "p_84d",
+  risk_per_alc = "p_65c",
+  risk_per_tob = "p_65a",
+  risk_per_mari = "p_91b",
+  risk_per_coca = "p_91d"
+)
+
+map_2011 <- list(
+  # Demographics 
+  sex = "q1",
+  age = "q2",
+  school = "q247",
+  school_type = "cdep",
+  region = "reg_cod",
+  religion = c("q234a", "q234b", "q234c", "q234d", "q234e"),
+  factor_rep = "fexp",
+  # Family Environment
+  living_sit = c("q167a", "q167b", "q167c", "q167d", "q167e", "q167f", "q167g", "q167h"),
+  atentos = "q6",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "q174",
+  reaction_drink_m = "q175",
+  reaction_mari_p = "q176",
+  reaction_mari_m = "q177",
+  # School Environment
+  performance = "p_23",
+  skipped = "q179",
+  drugs_in_school = "q182",
+  drugs_around_sch = "q183",
+  grades = "q180",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "q206",
+  friends_alc = "q205",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = c("q203a", "q203b", "q203c", "q203d"),
+  fri_reaction_d = c("q204a", "q204b", "q204c", "q204d"),
+  frequent_hangout = "q202",
+  # Substance Use & Perception
+  tried_alc = "q25",
+  tried_mari = "q77",
+  tried_tob = "q18",
+  tried_coca = "q96",
+  tried_other = c("q105", "q114", "q122a", "q122b", "q122c", "q122d", "q122e", "q122g", "q122h", "q122i", "q122j"),
+  freq_use_alc = "q31",
+  freq_use_mari = "q93",
+  freq_use_tob = "q23",
+  find_level_mari = "q90",
+  find_level_coca = "q133",
+  find_level_other = "p134",
+  risk_per_alc = "q17",
+  risk_per_tob = "q13",
+  risk_per_mari = "q65",
+  risk_per_coca = "q68"
+)
+
+map_2013 <- list(
+  # Demographics 
+  sex = "p2",
+  age = "p3",
+  school = "curso",
+  school_type = "cod_dep",
+  region = "cod_reg",
+  religion = "p_110",
+  factor_rep = "p108",
+  # Family Environment
+  living_sit = "p79",
+  atentos = "p6",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "p85_1",
+  reaction_drink_m = "p85_2",
+  reaction_mari_p = "p85_3",
+  reaction_mari_m = "p85_4",
+  # School Environment
+  performance = "p_23",
+  skipped = "p87",
+  drugs_in_school = "p91",
+  drugs_around_sch = "p92",
+  grades = "p88",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "p103",
+  friends_alc = "p102",
+  friends_coca = "p_61c",
+  friends_other_drugs = "p_61d",
+  fri_reaction_m = "p100",
+  fri_reaction_d = "p101",
+  frequent_hangout = "p99",
+  # Substance Use & Perception
+  tried_alc = "p15",
+  tried_mari = "p36",
+  tried_tob = "p8_9",
+  tried_coca = "p48",
+  tried_other = c("p54", "p60", "p67_1", "p67_2", "p67_3", "p67_4", "p67_5", "p67_6", "p67_7", "p67_8", "p67_9", "p67_10", "p67_11", "p67_12"),
+  freq_use_alc = "p21",
+  freq_use_mari = "p45",
+  freq_use_tob = "p13",
+  find_level_mari = "p42",
+  find_level_coca = "p52",
+  find_level_other = c("p64", "p58"),
+  risk_per_alc = "p8_7",
+  risk_per_tob = "p8_3",
+  risk_per_mari = "p35_2",
+  risk_per_coca = "p35_4"
+)
+
+map_2015 <- list(
+  # Demographics 
+  sex = "P1",
+  age = "P2",
+  school = "curso",
+  school_type = "dependencia",
+  region = "region",
+  religion = "P105",
+  factor_rep = "fexp",
+  # Family Environment
+  living_sit = "P75",
+  atentos = "P4",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "P82_a",
+  reaction_drink_m = "P82_b",
+  reaction_mari_p = "P82_c",
+  reaction_mari_m = "P82_d",
+  # School Environment
+  performance = "p_23",
+  skipped = "P84",
+  drugs_in_school = "P88",
+  drugs_around_sch = "P89",
+  grades = "P85",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "P99",
+  friends_alc = "P98",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "P96",
+  fri_reaction_d = "P97",
+  frequent_hangout = "p_40",
+  # Substance Use & Perception
+  tried_alc = "P15",
+  tried_mari = "P35",
+  tried_tob = "P7",
+  tried_coca = "P47",
+  tried_other = c("P54", "P60", "P65_a", "P65_b", "P65_c", "P65_d", "P65_e", "P65_f", "P65_g", "P65_h", "P65_i", "P65_j", "P65_k", "P65_l", "P65_m"),
+  freq_use_alc = "P21",
+  freq_use_mari = "P44",
+  freq_use_tob = "P11",
+  find_level_mari = "P41",
+  find_level_coca = "P51",
+  find_level_other = c("P33", "P57"),
+  risk_per_alc = "P6_d",
+  risk_per_tob = "P6_c",
+  risk_per_mari = "P34_b",
+  risk_per_coca = "P34_d"
+)
+
+map_2017 <- list(
+  # Demographics 
+  sex = "P1",
+  age = "P2",
+  school = "pb",
+  school_type = "cod_depe3",
+  region = "region",
+  religion = "P99",
+  factor_rep = "fexp",
+  # Family Environment
+  living_sit = "P75",
+  atentos = "P5",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "P79A",
+  reaction_drink_m = "P79B",
+  reaction_mari_p = "P79C",
+  reaction_mari_m = "P79D",
+  # School Environment
+  performance = "p_11",
+  skipped = "P81",
+  drugs_in_school = "P87",
+  drugs_around_sch = "P88",
+  grades = "P84",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "P95",
+  friends_alc = "P96",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "P94",
+  fri_reaction_d = "p_97",
+  frequent_hangout = "p_40",
+  # Substance Use & Perception
+  tried_alc = "P17",
+  tried_mari = "P34",
+  tried_tob = "P11",
+  tried_coca = "P45",
+  tried_other = c("P51", "P57", "P63A", "P63B", "P63C", "P63D", "P63E", "P63F", "P63G", "P63H", "P63I", "P63J", "P63K", "P63L", "P63M"),
+  freq_use_alc = "P23",
+  freq_use_mari = "P42",
+  freq_use_tob = "P15",
+  find_level_mari = "P40",
+  find_level_coca = "P49",
+  find_level_other = c("P55"),
+  risk_per_alc = "P10F",
+  risk_per_tob = "P10C",
+  risk_per_mari = "P33B",
+  risk_per_coca = "P33D"
+)
+
+map_2019 <- list(
+  # Demographics 
+  sex = "p1",
+  age = "p2",
+  school = "curso",
+  school_type = "cod_depe3",
+  region = "region",
+  religion = "p99",
+  factor_rep = "Factor",
+  # Family Environment
+  living_sit = "p73",
+  atentos = "p5",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "p79a",
+  reaction_drink_m = "p79b",
+  reaction_mari_p = "p79c",
+  reaction_mari_m = "p79d",
+  # School Environment
+  performance = "p_23",
+  skipped = "p81",
+  drugs_in_school = "p87",
+  drugs_around_sch = "p88",
+  grades = "p84",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "p95",
+  friends_alc = "p96",
+  friends_coca = "p_61c",
+  friends_other_drugs = "p_61d",
+  fri_reaction_m = "p94",
+  fri_reaction_d = "p_101",
+  frequent_hangout = "p_99",
+  # Substance Use & Perception
+  tried_alc = "p17",
+  tried_mari = "p34",
+  tried_tob = "p11",
+  tried_coca = "p45",
+  tried_other = c("p51", "p57", "p67_1", "p63a", "p63b", "p63c", "p63d", "p63e", "p63f", "p63g", "p63h", "p63i", "p63j", "p63k","p63l","p63m"),
+  freq_use_alc = "p23",
+  freq_use_mari = "p42",
+  freq_use_tob = "p15",
+  find_level_mari = "p40",
+  find_level_coca = "p49",
+  find_level_other = "p55",
+  risk_per_alc = "p10f",
+  risk_per_tob = "p10c",
+  risk_per_mari = "p33b",
+  risk_per_coca = "p33d"
+)
+
+map_2021 <- list(
+  # Demographics 
+  sex = "P1",
+  age = "P2",
+  school = "CURSO",
+  school_type = "COD_DEPE3",
+  region = "region",
+  religion = "P102",
+  factor_rep = "FACTOR",
+  # Family Environment
+  living_sit = "P74",
+  atentos = "P5",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "P79A",
+  reaction_drink_m = "P79B",
+  reaction_mari_p = "P79C",
+  reaction_mari_m = "P79D",
+  # School Environment
+  performance = "p_11",
+  skipped = "P81",
+  drugs_in_school = "P87",
+  drugs_around_sch = "P88",
+  grades = "P84",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "P95",
+  friends_alc = "P96",
+  friends_coca = "p61c",
+  friends_other_drugs = "p61d",
+  fri_reaction_m = "P94",
+  fri_reaction_d = "p_97",
+  frequent_hangout = "p_40",
+  # Substance Use & Perception
+  tried_alc = "P17",
+  tried_mari = "P35",
+  tried_tob = "P11",
+  tried_coca = "P46",
+  tried_other = c("P52", "P58", "P64A", "P64B", "P64C", "P64D", "P64E", "P64F", "P64G", "P64H", "P64I", "P64J", "P64K", "P64L", "P64M"),
+  freq_use_alc = "P23",
+  freq_use_mari = "P43",
+  freq_use_tob = "P15",
+  find_level_mari = "P41",
+  find_level_coca = "P50",
+  find_level_other = c("P56"),
+  risk_per_alc = "P10F",
+  risk_per_tob = "P10C",
+  risk_per_mari = "P34B",
+  risk_per_coca = "P34D"
+)
+
+map_2023 <- list(
+  # Demographics 
+  sex = "P1",
+  age = "P2",
+  school = "CURSO",
+  school_type = "COD_DEPE3",
+  region = "REGION",
+  religion = "P93",
+  factor_rep = "FACTOR",
+  # Family Environment
+  living_sit = "P78",
+  atentos = "P5",
+  rel_padre = "p_14",
+  rel_madre = "p_15",
+  parents_re = "p_16",
+  reaction_drink_p = "P82A",
+  reaction_drink_m = "P82B",
+  reaction_mari_p = "P82C",
+  reaction_mari_m = "P82D",
+  # School Environment
+  performance = "p_11",
+  skipped = "P_81",
+  drugs_in_school = "P85",
+  drugs_around_sch = "P86",
+  grades = "P_84",
+  # Peer & Social Circles
+  close_friends_amt = "p52",
+  friends_m = "P_95",
+  friends_alc = "P_96",
+  friends_coca = "p_61c",
+  friends_other_drugs = "p_61d",
+  fri_reaction_m = "P_94",
+  fri_reaction_d = "p_97",
+  frequent_hangout = "p_40",
+  # Substance Use & Perception
+  tried_alc = "P17",
+  tried_mari = "P35",
+  tried_tob = "P11",
+  tried_coca = "P46",
+  tried_other = c("P53", "P58", "P63", "P69A", "P69B", "P69C", "P69D", "P69E", "P69F", "P69G", "P69H", "P69I", "P69J", "P69K", "P69L", "P69M"),
+  freq_use_alc = "P23",
+  freq_use_mari = "P43",
+  freq_use_tob = "P15",
+  find_level_mari = "P41",
+  find_level_coca = "P50",
+  find_level_other = c("P56", "P69"),
+  risk_per_alc = "P10F",
+  risk_per_tob = "P10C",
+  risk_per_mari = "P34B",
+  risk_per_coca = "P34D"
+)
+
+master_maps <- list(
+  "2001" = map_2001, "2003" = map_2003, "2005" = map_2005,
+  "2007" = map_2007, "2009" = map_2009, "2011" = map_2011,
+  "2013" = map_2013, "2015" = map_2015, "2017" = map_2017,
+  "2019" = map_2019, "2021" = map_2021, "2023" = map_2023
+)
+
+```
+
+
+```{r}
+# ======================================================================
+# PATCH for your master_maps / harmonize_wave  (keeps your structure)
+# 1) Paste the "PATCH A" chunk RIGHT AFTER `master_maps <- list(...)`.
+# 2) Replace your harmonize_wave() with the one in "PATCH B".
+# Everything else in your file stays as it is.
+# ======================================================================
+
+library(dplyr); library(purrr); library(tibble); library(haven)
+
+# ---------------------------- PATCH A ---------------------------------
+# Edits verified against enpe_master_variable_dictionary.txt
+
+# A1. Weights (the only columns that exist as weights in each wave)
+#     2005, 2009, 2017: no weight column exists -> NA (treated as weight 1 later)
+master_maps[["2001"]]$factor_rep <- "factor_f"
+master_maps[["2003"]]$factor_rep <- "exp"
+master_maps[["2005"]]$factor_rep <- character(0)
+master_maps[["2007"]]$factor_rep <- "factor"
+master_maps[["2009"]]$factor_rep <- character(0)
+master_maps[["2011"]]$factor_rep <- "samplingweight"   # "fexp" also exists; confirm which is the design weight
+master_maps[["2013"]]$factor_rep <- "samplingweight"   # p108 is RELIGION, not a weight
+master_maps[["2015"]]$factor_rep <- "Fexp"             # capital F
+master_maps[["2017"]]$factor_rep <- character(0)
+master_maps[["2019"]]$factor_rep <- "Factor"
+master_maps[["2021"]]$factor_rep <- "FACTOR"
+master_maps[["2023"]]$factor_rep <- "FACTOR"
+
+# A2. 2005 30-day items: p63 = cigarettes/day, p64_a = marijuana frequency (not 30-day).
+#     30-day DAYS items are p67 (tobacco), p68 (alcohol), p72 (marijuana)
+master_maps[["2005"]]$freq_use_tob  <- "p67"
+master_maps[["2005"]]$freq_use_alc  <- "p68"
+master_maps[["2005"]]$freq_use_mari <- "p72"
+
+# A3. 2005 tried_other contained p58_g, which is already tried_coca (double counting)
+master_maps[["2005"]]$tried_other <- setdiff(master_maps[["2005"]]$tried_other, "p58_g")
+
+# A4. 2021: P79A/B are parents' alcohol HABIT, not reaction. Reaction items are P80A-D
+#     (labels truncated: confirm A/B = alcohol dad/mom, C/D = marijuana dad/mom)
+master_maps[["2021"]]$reaction_drink_p <- "P80A"
+master_maps[["2021"]]$reaction_drink_m <- "P80B"
+master_maps[["2021"]]$reaction_mari_p  <- "P80C"
+master_maps[["2021"]]$reaction_mari_m  <- "P80D"
+
+# A5. Entries whose column does not exist in that wave. They were silently becoming NA;
+#     make that explicit so nobody mistakes them for data.
+drop_missing <- list(
+  "2003" = "risk_per_coca",
+  "2005" = c("friends_coca","friends_other_drugs"),
+  "2007" = c("religion","friends_coca","friends_other_drugs"),
+  "2009" = c("close_friends_amt","friends_coca","friends_other_drugs"),
+  "2011" = c("rel_padre","rel_madre","parents_re","performance","close_friends_amt",
+             "friends_coca","friends_other_drugs","find_level_other"),
+  "2013" = c("religion","rel_padre","rel_madre","parents_re","performance",
+             "friends_coca","friends_other_drugs"),
+  "2015" = c("rel_padre","rel_madre","parents_re","performance","close_friends_amt",
+             "friends_coca","friends_other_drugs","frequent_hangout"),
+  "2017" = c("rel_padre","rel_madre","parents_re","performance","friends_coca",
+             "friends_other_drugs","fri_reaction_d","frequent_hangout"),
+  "2019" = c("rel_padre","rel_madre","parents_re","performance","friends_coca",
+             "friends_other_drugs","fri_reaction_d","frequent_hangout"),
+  "2021" = c("rel_padre","rel_madre","parents_re","performance","friends_coca",
+             "friends_other_drugs","fri_reaction_m","fri_reaction_d","frequent_hangout"),
+  "2023" = c("rel_padre","rel_madre","parents_re","performance","friends_coca",
+             "friends_other_drugs","fri_reaction_m","fri_reaction_d","frequent_hangout")
+)
+for (yr in names(drop_missing)) for (v in drop_missing[[yr]]) master_maps[[yr]][[v]] <- character(0)
+
+# A6. School identifier (exists in every wave; IDCOLEGIO in 2021/2023 is matched case-insensitively)
+for (yr in names(master_maps)) master_maps[[yr]]$school_id <- "idcolegio"
+
+# A7. 2021 school items were pointing at the wrong questions:
+#     P87 = "how likely to finish 4 medio", P88 = "how likely to keep studying" (not drugs).
+#     Drugs at school = P85, drugs around school = P86 (same wording as 2023 P85/P86).
+#     P81 = school participation item, P84 = "students bring/take drugs": not skipped/grades -> drop until checked.
+master_maps[["2021"]]$drugs_in_school  <- "P85"
+master_maps[["2021"]]$drugs_around_sch <- "P86"
+master_maps[["2021"]]$skipped          <- character(0)
+master_maps[["2021"]]$grades           <- character(0)
+
+# Entries that exist but need a manual decision (not changed here):
+#   2017 school_type cod_dep3 / 2019 / 2021 / 2023: column missing (check the dependency column name)
+#   2019 tried_other p67_1 missing (dropped automatically by intersect)
+#   2023 skipped P_81, grades P_84, friends_m P_95, friends_alc P_96: real names are P81/P84/P95/P96?
+#        (check; 2023 P81 is parents' consumption, so P_81 is NOT "skipped" -- find the right item)
+#   2023 find_level_other "P69" missing (P69A.. are the sub-items)
+#   2017/2019: P79A-D / p79a-d may also be habit items like 2021 -> check labels before using
+
+# ---------------------------- PATCH B ---------------------------------
+# Changes vs your version:
+#  * case-insensitive column matching (P52 vs p52, Depe vs depe)
+#  * haven labels stripped before bind_rows()
+#  * multi-column targets: "any yes" for tried_other (Sí=1, No=2), otherwise first column
+#    (max() across columns is wrong for 1/2 coding and meaningless for categorical items)
+#  * reports mapped columns that are not found
+
+multi_any_yes <- c("tried_other")
+
+harmonize_wave <- function(df, year_str, map_list) {
+
+  df <- df %>% mutate(across(everything(), ~ if (inherits(.x, "haven_labelled")) as.numeric(zap_labels(.x)) else .x))
+  lookup <- setNames(names(df), tolower(names(df)))
+
+  out <- tibble(.rows = nrow(df))
+  out$survey_year <- as.integer(year_str)
+
+  for (target in names(map_list)) {
+    raw   <- map_list[[target]]
+    found <- unname(lookup[tolower(raw)]); found <- found[!is.na(found)]
+    if (length(raw) && length(found) < length(raw))
+      message(year_str, " | ", target, ": not found -> ", paste(setdiff(tolower(raw), tolower(found)), collapse = ", "))
+
+    if (length(found) == 0) {
+      out[[target]] <- NA
+    } else if (length(found) == 1 || !(target %in% multi_any_yes)) {
+      out[[target]] <- df[[found[1]]]
+    } else {
+      m <- sapply(df[found], function(x) suppressWarnings(as.numeric(x)))
+      m[!(m %in% c(1, 2))] <- NA
+      out[[target]] <- apply(m, 1, function(r) if (all(is.na(r))) NA_real_ else if (any(r == 1, na.rm = TRUE)) 1 else 2)
+    }
+  }
+
+  # Uniform types across waves so bind_rows() works:
+  #  text-type targets -> character; everything else -> numeric.
+  #  Warns if a column that is mostly text (e.g. "Si"/"No") would be wiped to NA.
+  text_targets <- c("region", "school_type", "sex", "school_id")
+  num_targets  <- setdiff(names(out), c("survey_year", text_targets))
+  for (v in num_targets) {
+    x <- trimws(as.character(out[[v]]))
+    n <- suppressWarnings(as.numeric(x))
+    lost <- sum(is.na(n) & !is.na(x) & x != "")
+    if (lost > 0.5 * sum(!is.na(x) & x != ""))
+      message(year_str, " | ", v, ": mostly non-numeric text (e.g. '",
+              head(x[is.na(n) & !is.na(x)], 1), "') -> set to NA; needs manual recode")
+    out[[v]] <- n
+  }
+  for (v in setdiff(text_targets, "sex")) out[[v]] <- as.character(out[[v]])
+
+  out %>% mutate(
+    age        = suppressWarnings(as.numeric(age)),
+    factor_rep = suppressWarnings(as.numeric(factor_rep)),
+    region     = as.character(region),
+    sex = case_match(as.character(sex),
+                     c("1", "M", "Masculino", "HOMBRE") ~ "Male",
+                     c("2", "F", "Femenino", "MUJER")  ~ "Female",
+                     .default = NA_character_)
+  )
+}
+
+# run exactly as before
+pooled_survey_data <- imap(master_maps, ~ harmonize_wave(enpe_list[[.y]], .y, .x)) %>% bind_rows()
+# NOTE: your original called harmonize_wave(.x, .y, master_maps[[.y]]) with .x = the MAP, not the data frame.
+# That passes the list of column names as `df`. Use the wave data frames (enpe_list[[.y]]) as above.
+
+```
+
+## Clustering & Predictive Modeling 
+
+```{r}
+
+# ======================================================================
+# ENPE: LCA -> high-risk class -> LASSO / Random Forest / XGBoost
+# Run top to bottom. Starts from `pooled_survey_data` (from harmonize_wave).
+# Each STEP says what it does and what to look at before going on.
+# ======================================================================
+library(poLCA); library(glmnet); library(ranger); library(xgboost); library(pROC)
+set.seed(2024)
+
+# ---------------- SETTINGS YOU MAY NEED TO CHANGE ----------------------
+K_final         <- 3     # number of latent classes (choose after STEP 3 table)
+train_last_year <- 2015  # out-of-time: train on <= this year, test on later years
+max_train_rows  <- 100000  # speeds up random forest / xgboost
+
+# ======================= STEP 1: clean + recode ========================
+# Ever-use items: 1 = Si, 2 = No  -> 1/0.   30-day items: "none" code -> 0, higher -> 1.
+ever  <- function(x) case_when(x == 1 ~ 1, x == 2 ~ 0, TRUE ~ NA_real_)
+# 30-day items are usually SKIPPED by students who never used the substance (NA = "no use").
+# Rule: never used (ever == 0)  -> 30-day use = 0, whatever the raw value / NA.
+#       ever-user with an answer -> none code = 0, higher = 1.
+#       ever-user with NA        -> missing (set na30_is_zero_for_ever_users <- TRUE if the
+#                                   check table below shows NA also means "0 days" for them).
+na30_is_zero_for_ever_users <- FALSE
+# In 2003-2023 the 30-day items are DAYS used (0-30); 88 / 99 = don't know / no answer.
+# (2001 uses a different 1-4 frequency scale, so 2001 is left out of the LCA below.)
+use30 <- function(x, e) {
+  out <- case_when(!is.na(x) & x == 0             ~ 0,
+                   !is.na(x) & x >= 1 & x <= 30   ~ 1,
+                   TRUE ~ NA_real_)
+  out[!is.na(e) & e == 0] <- 0
+  if (na30_is_zero_for_ever_users) out[!is.na(e) & e == 1 & is.na(x)] <- 0
+  out
+}
+
+dat <- pooled_survey_data %>%
+  filter(age >= 13, age <= 18) %>%
+  mutate(
+    male   = case_when(sex == "Male" ~ 1, sex == "Female" ~ 0, TRUE ~ NA_real_),
+    school_id = paste(survey_year, school_id),   # year + idcolegio: a school-wave is one cluster
+    tob_e = ever(tried_tob), alc_e = ever(tried_alc), mar_e = ever(tried_mari),
+    tob_30 = use30(freq_use_tob, tob_e), alc_30 = use30(freq_use_alc, alc_e), mar_30 = use30(freq_use_mari, mar_e),
+    weight = if_else(is.na(factor_rep) | factor_rep <= 0, 1, factor_rep)   # waves without a weight -> 1
+  ) %>%
+  group_by(survey_year) %>% mutate(weight = weight / mean(weight)) %>% ungroup()  # each wave counts alike
+
+# CHECK: among EVER-USERS, share of NA in the raw 30-day item, by wave.
+# ~0%  -> NA only comes from skipping (current rule is right).
+# high -> item not asked that wave (wave drops out of the LCA), or NA also means "0 days"
+#         (then set na30_is_zero_for_ever_users <- TRUE, only if that is true for those waves).
+print(dat %>% group_by(survey_year) %>%
+        summarise(tob = round(mean(is.na(freq_use_tob[tob_e %in% 1])), 2),
+                  alc = round(mean(is.na(freq_use_alc[alc_e %in% 1])), 2),
+                  mar = round(mean(is.na(freq_use_mari[mar_e %in% 1])), 2)))
+
+# CHECK: raw 30-day codes per wave (is `use30_none_code` right?) and share who report use
+print(table(dat$survey_year, dat$freq_use_tob, useNA = "ifany"))
+print(dat %>% group_by(survey_year) %>%
+        summarise(across(c(tob_e, alc_e, mar_e, tob_30, alc_30, mar_30), ~ round(mean(.x, na.rm = TRUE), 3))))
+
+# ======================= STEP 2: data for the LCA ======================
+lca_vars <- c("tob_e", "alc_e", "mar_e", "tob_30", "alc_30", "mar_30")
+dat_lca  <- dat %>% filter(survey_year != 2001) %>%                  # 2001: 30-day items on a different scale
+  filter(if_all(all_of(lca_vars), ~ !is.na(.x)))
+cat("Waves in LCA:", sort(unique(dat_lca$survey_year)), "\n")
+
+lca_y <- as.data.frame(dat_lca[lca_vars] + 1)       # poLCA needs categories 1/2, not 0/1
+lca_y[] <- lapply(lca_y, as.integer)
+f_lca <- as.formula(paste0("cbind(", paste(lca_vars, collapse = ","), ") ~ 1"))
+
+# ======================= STEP 3: how many classes? =====================
+# Fit on a random sample (fast). Lower BIC = better; entropy near 1 = clean classes.
+lca_sample <- lca_y[sample(nrow(lca_y), min(20000, nrow(lca_y))), ]
+fits <- lapply(2:4, function(k) poLCA(f_lca, lca_sample, nclass = k, nrep = 5, verbose = FALSE))
+print(data.frame(
+  K = 2:4,
+  BIC = sapply(fits, `[[`, "bic"),
+  AIC = sapply(fits, `[[`, "aic"),
+  smallest_class = sapply(fits, function(m) round(min(m$P), 3))
+))
+# -> Edit K_final at the top if you prefer another K, then continue.
+
+# ======================= STEP 4: final LCA + "high-risk" class =========
+lca_fit <- fits[[K_final - 1]]
+
+# Which class is high-risk? The one with the highest total probability of "used" (category 2)
+use_prob <- sapply(seq_len(K_final), function(k) sum(sapply(lca_fit$probs, function(p) p[k, 2])))
+hi_class <- which.max(use_prob)
+print(round(sapply(lca_fit$probs, function(p) p[, 2]), 2))   # rows = classes, columns = items
+cat("High-risk class =", hi_class, " | class sizes:", round(lca_fit$P, 3), "\n")
+
+# Classify EVERY row (not just the sample)
+post <- poLCA.posterior(lca_fit, as.matrix(lca_y))
+dat_lca$p_high     <- post[, hi_class]
+dat_lca$high_risk  <- as.integer(dat_lca$p_high > 0.5)
+
+# Weighted share of high-risk students by year. Does it decline?
+trend <- dat_lca %>% group_by(survey_year) %>%
+  summarise(share = weighted.mean(high_risk, weight), .groups = "drop")
+print(trend)
+ggplot(trend, aes(survey_year, share)) + geom_line() + geom_point() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "High-risk class share by year (weighted)", x = NULL, y = NULL)
+
+# ======================= STEP 5: choose predictors =====================
+# Predictors must NOT be the six substance items used to define the class.
+candidates <- c("age", "male", "atentos", "living_sit",
+                "reaction_drink_p", "reaction_drink_m", "reaction_mari_p", "reaction_mari_m",
+                "skipped", "drugs_in_school", "drugs_around_sch", "grades",
+                "risk_per_alc", "risk_per_tob", "risk_per_mari",
+                "friends_m", "friends_alc", "frequent_hangout")
+candidates <- intersect(candidates, names(dat_lca))
+
+# Risk-perception items: 1 = no risk, 2 = slight, 3 = moderate, 4 = great, 9 = "No se" (don't know).
+# 9 is NOT "more risk": set it (and anything outside 1-4) to NA.
+risk_vars <- intersect(c("risk_per_alc", "risk_per_tob", "risk_per_mari"), names(dat_lca))
+print(lapply(risk_vars, function(v) table(dat_lca$survey_year, dat_lca[[v]], useNA = "ifany")))  # CHECK codes per wave
+dat_lca <- dat_lca %>% mutate(across(all_of(risk_vars), ~ if_else(.x %in% 1:4, .x, NA_real_)))
+
+# Keep only items answered (>=85%) in EVERY wave. Otherwise "missing" would just identify the year.
+coverage <- dat_lca %>% group_by(survey_year) %>%
+  summarise(across(all_of(candidates), ~ mean(!is.na(.x))), .groups = "drop")
+print(coverage)
+features <- candidates[sapply(candidates, function(v) min(coverage[[v]]) >= 0.85)]
+cat("Features used:", paste(features, collapse = ", "), "\n")
+stopifnot(length(features) >= 3)
+
+# ======================= STEP 6: train / test ==========================
+# Out-of-time split: train on early waves, test on later waves (no student overlap possible).
+train <- dat_lca %>% filter(survey_year <= train_last_year)
+test  <- dat_lca %>% filter(survey_year >  train_last_year)
+if (nrow(train) > max_train_rows) train <- train[sample(nrow(train), max_train_rows), ]
+cat("Train:", nrow(train), "| Test:", nrow(test), "\n")
+
+med <- sapply(train[features], median, na.rm = TRUE)            # impute with TRAIN medians
+make_x <- function(d) { x <- as.matrix(d[features]); for (v in features) x[is.na(x[, v]), v] <- med[v]; x }
+x_tr <- make_x(train); y_tr <- train$high_risk; w_tr <- train$weight
+x_te <- make_x(test);  y_te <- test$high_risk;  w_te <- test$weight
+
+# School-grouped CV folds: all students of a school stay in the same fold (no leakage inside training).
+k_folds <- 5
+sch  <- unique(train$school_id)
+foldid <- sample(rep_len(1:k_folds, length(sch)))[match(train$school_id, sch)]
+cat("Schools in training:", length(sch), "\n")
+
+# Do schools in the test waves also appear in training? (only meaningful if idcolegio is stable across years)
+ids_tr <- sub("^[0-9]{4} ", "", train$school_id); ids_te <- sub("^[0-9]{4} ", "", test$school_id)
+cat("Share of test students whose idcolegio also appears in training:", round(mean(ids_te %in% ids_tr), 3), "\n")
+
+# ======================= STEP 7: models ================================
+# --- 7a LASSO (logistic with L1 penalty) ---
+lasso <- cv.glmnet(x_tr, y_tr, family = "binomial", weights = w_tr, alpha = 1, foldid = foldid)
+p_lasso <- as.numeric(predict(lasso, x_te, s = "lambda.1se", type = "response"))
+
+# --- 7b Random forest ---
+rf <- ranger(y ~ ., data = data.frame(y = factor(y_tr), x_tr), probability = TRUE,
+             num.trees = 300, min.node.size = 50, case.weights = w_tr, importance = "impurity")
+p_rf <- predict(rf, data.frame(x_te))$predictions[, "1"]
+
+# --- 7c XGBoost (number of trees chosen by 5-fold CV) ---
+xp <- list(objective = "binary:logistic", eval_metric = "auc",
+           max_depth = 4, eta = 0.1, subsample = 0.8, colsample_bytree = 0.8)
+dtr <- xgb.DMatrix(x_tr, label = y_tr, weight = w_tr)
+cv  <- xgb.cv(params = xp, data = dtr, nrounds = 300, folds = lapply(1:k_folds, function(k) which(foldid == k)),
+              early_stopping_rounds = 20, verbose = 0)
+best_n <- which.max(cv$evaluation_log$test_auc_mean)
+xgb <- xgb.train(params = xp, data = dtr, nrounds = best_n)
+p_xgb <- predict(xgb, xgb.DMatrix(x_te))
+
+# ======================= STEP 8: compare ================================
+preds <- list(LASSO = p_lasso, RandomForest = p_rf, XGBoost = p_xgb)
+auc_tab <- data.frame(model = names(preds),
+                      AUC = sapply(preds, function(p) as.numeric(auc(roc(y_te, p, levels = c(0, 1), direction = "<", quiet = TRUE)))))
+print(auc_tab)
+
+# ROC curves
+rocs <- lapply(preds, function(p) roc(y_te, p, levels = c(0, 1), direction = "<", quiet = TRUE))
+ggroc(rocs) + geom_abline(intercept = 1, slope = 1, linetype = 2) + labs(title = "ROC (out-of-time test)", colour = NULL)
+
+# Does each model track the real trend? Observed vs predicted share by test year
+calib <- bind_rows(lapply(names(preds), function(m)
+  test %>% mutate(pred = preds[[m]]) %>% group_by(survey_year) %>%
+    summarise(observed = weighted.mean(high_risk, weight), predicted = weighted.mean(pred, weight), .groups = "drop") %>%
+    mutate(model = m)))
+print(calib)
+ggplot(calib, aes(survey_year)) + geom_line(aes(y = observed), linewidth = 1) +
+  geom_line(aes(y = predicted, colour = model), linetype = 2) +
+  scale_y_continuous(labels = scales::percent) + labs(title = "Observed (solid) vs predicted share high-risk", y = NULL, x = NULL)
+
+# ======================= STEP 9: what matters? ==========================
+print(as.matrix(coef(lasso, s = "lambda.1se")))     # LASSO coefficients (0 = dropped)
+print(sort(rf$variable.importance, decreasing = TRUE))
+print(xgb.importance(model = xgb))
+
+```
+## Validation
+
+```{r}
+
+K <- ncol(post); ent <- 1 + sum(post * log(post + 1e-12)) / (nrow(post) * log(K)); ent
+
+# a) Baselines: does a model beat age alone?
+base <- glm(y ~ age, data = data.frame(y = y_tr, age = x_tr[, "age"]), family = quasibinomial, weights = w_tr)
+preds$Baseline_age <- predict(base, data.frame(age = x_te[, "age"]), type = "response")
+
+# b) Weighted Brier score (lower is better; 0.25 = no skill when prevalence is 50%)
+sapply(preds, function(p) weighted.mean((p - y_te)^2, w_te))
+
+# c) AUC with 95% CI, and AUC by year (does it hold in 2023?)
+ci.auc(roc(y_te, preds$XGBoost, levels = c(0, 1), direction = "<", quiet = TRUE))
+by_year <- bind_rows(lapply(names(preds), function(m)
+  test %>% mutate(p = preds[[m]]) %>% group_by(survey_year) %>%
+    summarise(AUC = as.numeric(auc(roc(high_risk, p, levels = c(0, 1), direction = "<", quiet = TRUE))), .groups = "drop") %>%
+    mutate(model = m)))
+print(by_year)
+
+# d) Calibration: predicted vs observed in 10 risk bins
+cal <- test %>% mutate(p = preds$XGBoost, bin = ntile(p, 10)) %>%
+  group_by(bin) %>% summarise(pred = weighted.mean(p, weight), obs = weighted.mean(high_risk, weight))
+ggplot(cal, aes(pred, obs)) + geom_point() + geom_abline(linetype = 2) + labs(x = "Predicted", y = "Observed")
+
+cal_all <- bind_rows(lapply(c("LASSO", "RandomForest", "XGBoost"), function(m) {
+  test %>%
+    mutate(p = preds[[m]], bin = ntile(p, 10)) %>%
+    group_by(bin) %>%
+    summarise(pred = weighted.mean(p, weight),
+              obs  = weighted.mean(high_risk, weight),
+              .groups = "drop") %>%
+    mutate(model = m)
+}))
+
+ggplot(cal_all, aes(pred, obs)) +
+  geom_abline(linetype = 2) + geom_line() + geom_point() +
+  facet_wrap(~model) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Predicted", y = "Observed")
+
+```
+
+## Interaction
+
+```{r}
+library(survey)
+
+max_rows <- 100000     # subsample for speed in the screening (set to Inf to use everything)
+vars <- intersect(c("age", "male", "risk_per_mari", "reaction_mari_m", "reaction_mari_p",
+                    "drugs_in_school", "atentos"), features)   # only predictors that passed coverage
+cat("Variables used:", paste(vars, collapse = ", "), "\n")
+
+# ================= STEP 1: analysis data =================
+idat <- dat_lca %>%
+  dplyr::select(high_risk, weight, school_id, survey_year, all_of(vars)) %>%
+  filter(if_all(all_of(vars), ~ !is.na(.x)))
+if (nrow(idat) > max_rows) idat <- idat %>% slice_sample(n = max_rows)
+
+# z-scored copy for screening (so every interaction is "per 1 SD x 1 SD" and comparable)
+z <- function(x) as.numeric(scale(x))
+zdat <- idat %>% mutate(across(all_of(vars), z), year_z = z(survey_year))
+all_vars <- c(vars, "year_z")          # year_z lets us ask: does this association change over time?
+
+# ================= STEP 2: screen ALL pairs =================
+# For each pair, add ONE interaction to a model with all main effects.
+# Survey-weighted, school = cluster. Ranked by effect size, because with this many students
+# nearly every p-value is tiny.
+des_z <- svydesign(ids = ~school_id, weights = ~weight, data = zdat, nest = TRUE)
+pairs <- combn(all_vars, 2, simplify = FALSE)
+
+screen <- bind_rows(lapply(pairs, function(p) {
+  term <- paste0(p[1], ":", p[2])
+  f <- as.formula(paste("high_risk ~", paste(all_vars, collapse = " + "), "+", term))
+  m <- svyglm(f, design = des_z, family = quasibinomial())
+  data.frame(var1 = p[1], var2 = p[2],
+             log_OR = unname(coef(m)[term]),
+             OR_per_SDxSD = exp(unname(coef(m)[term])),
+             p_value = regTermTest(m, term)$p)
+})) %>% arrange(desc(abs(log_OR)))
+print(screen)
+
+screen %>% slice_head(n = 10) %>%
+  mutate(pair = paste(var1, "x", var2)) %>%
+  ggplot(aes(reorder(pair, abs(log_OR)), log_OR)) +
+  geom_col() + coord_flip() +
+  labs(title = "Strongest pairwise interactions (log odds ratio, per SD x SD)", x = NULL, y = "log OR")
+# log OR > 0: the two factors strengthen each other; < 0: one weakens the other's effect.
+
+# ================= STEP 3: look at one pair closely =================
+a <- "risk_per_mari"; b <- "reaction_mari_m"     # <- change to the pair you want (e.g. the top of the screen)
+
+# 3a) Observed high-risk share in each combination of the two variables
+heat <- idat %>% mutate(A = .data[[a]], B = .data[[b]]) %>%
+  group_by(A, B) %>%
+  summarise(share = weighted.mean(high_risk, weight), n = n(), .groups = "drop") %>%
+  filter(n >= 100)                              # hide tiny cells
+ggplot(heat, aes(factor(A), factor(B), fill = share)) +
+  geom_tile() + geom_text(aes(label = scales::percent(share, 1)), size = 3) +
+  scale_fill_gradient(low = "white", high = "firebrick", labels = scales::percent) +
+  labs(title = paste("High-risk share by", a, "and", b), x = a, y = b, fill = "High-risk")
+
+# 3b) Model-based interaction plot: predicted probability of high-risk (other covariates at their mean)
+plot_interaction <- function(a, b) {
+  covs <- setdiff(c("age", "male"), c(a, b))
+  f <- as.formula(paste("high_risk ~", a, "*", b, if (length(covs)) paste("+", paste(covs, collapse = " + "))))
+  m <- glm(f, data = idat, weights = weight, family = quasibinomial())   # same point estimates as svyglm
+  lv <- function(x) { u <- sort(unique(x)); if (length(u) <= 5) u else quantile(x, c(.1, .5, .9)) }
+  grid <- expand.grid(lv(idat[[a]]), lv(idat[[b]])); names(grid) <- c(a, b)
+  for (v in covs) grid[[v]] <- mean(idat[[v]])
+  grid$p <- predict(m, newdata = grid, type = "response")
+  grid$grp <- factor(round(grid[[b]], 2))
+  ggplot(grid, aes(x = .data[[a]], y = p, colour = grp, group = grp)) +
+    geom_line() + geom_point() +
+    scale_y_continuous(labels = scales::percent) +
+    labs(title = paste("Predicted high-risk probability:", a, "x", b), x = a, y = NULL, colour = b)
+}
+plot_interaction(a, b)
+# Parallel lines = no interaction. Lines that fan out or cross = the effect of one factor depends on the other.
+
+# ================= STEP 4: do trends differ by group? (interaction with time) =================
+stopifnot("risk_per_mari" %in% vars)
+tr <- idat %>% mutate(
+  `Perceived risk of marijuana` = if_else(risk_per_mari >= 3, "Moderate/great", "None/slight"),
+  Sex = if_else(male == 1, "Boys", "Girls"),
+  Age = if_else(age <= 15, "13-15", "16-18"))
+tr_long <- tr %>%
+  pivot_longer(c(`Perceived risk of marijuana`, Sex, Age), names_to = "dimension", values_to = "group") %>%
+  group_by(dimension, group, survey_year) %>%
+  summarise(share = weighted.mean(high_risk, weight), .groups = "drop")
+ggplot(tr_long, aes(survey_year, share, colour = group)) +
+  geom_line() + geom_point() + facet_wrap(~dimension) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "High-risk share over time, by group", x = NULL, y = NULL, colour = NULL)
+# Did the decline happen in every group, or mainly in one?
+
+# ================= STEP 5: what did XGBoost learn? (SHAP interaction strength) =================
+shap_int <- tryCatch({
+  s <- x_te[sample(nrow(x_te), min(3000, nrow(x_te))), , drop = FALSE]
+  arr <- predict(xgb, xgb.DMatrix(s), predinteraction = TRUE)
+  p <- ncol(s)
+  m <- apply(abs(arr[, 1:p, 1:p, drop = FALSE]), c(2, 3), mean)
+  dimnames(m) <- list(colnames(s), colnames(s)); diag(m) <- 0; m
+}, error = function(e) { message("SHAP interactions not available in this xgboost version: ", conditionMessage(e)); NULL })
+
+if (!is.null(shap_int)) {
+  ggplot(as.data.frame(as.table(shap_int)), aes(Var1, Var2, fill = Freq)) +
+    geom_tile() + scale_fill_gradient(low = "white", high = "steelblue") +
+    labs(title = "XGBoost SHAP Interaction Means", x = NULL, y = NULL, fill = NULL) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+z <- function(x) as.numeric(scale(x))
+idat_z <- idat %>% mutate(across(all_of(vars), z),
+                          period = cut(survey_year, c(2002, 2009, 2015, 2023),
+                                       labels = c("2003-09", "2011-15", "2017-23")))
+coefs <- bind_rows(lapply(levels(idat_z$period), function(pp) {
+  d <- idat_z %>% filter(period == pp)
+  m <- glm(reformulate(vars, "high_risk"), data = d, weights = weight, family = quasibinomial())
+  data.frame(period = pp, term = names(coef(m))[-1], OR = exp(coef(m)[-1]))
+}))
+print(coefs)
+ggplot(coefs, aes(period, OR, group = term)) +
+  geom_hline(yintercept = 1, linetype = 2) + geom_line() + geom_point() +
+  facet_wrap(~term, scales = "free_y") +
+  labs(title = "Odds ratio per 1 SD of each factor, by period", x = NULL, y = "Odds ratio")
+
+
+```
+
+```{r}
+
+# ---------- 1) Test-set metrics (weighted, on predicted probabilities) ----------
+metrics <- bind_rows(lapply(names(preds), function(m) {
+  p   <- preds[[m]]
+  sse <- sum(w_te * (y_te - p)^2)
+  sst <- sum(w_te * (y_te - weighted.mean(y_te, w_te))^2)
+  data.frame(model = m,
+             AUC  = as.numeric(auc(roc(y_te, p, levels = c(0, 1), direction = "<", quiet = TRUE))),
+             R2   = 1 - sse / sst,              # 0 = no better than predicting the average share
+             RMSE = sqrt(sse / sum(w_te)))
+}))
+prev <- weighted.mean(y_te, w_te)
+cat("RMSE of a prevalence-only guess:", round(sqrt(prev * (1 - prev)), 3), "\n")
+
+# ---------- 2) Importance on a common scale (% of each model's total) ----------
+n_top <- 5
+sd_x  <- apply(x_tr, 2, sd)
+b     <- as.matrix(coef(lasso, s = "lambda.1se"))[-1, 1]        # drop intercept
+imp_lasso <- abs(b * sd_x[names(b)])                              # standardized |coefficient|
+imp_rf    <- rf$variable.importance
+xi        <- as.data.frame(xgb.importance(model = xgb))
+imp_xgb   <- setNames(xi$Gain, xi$Feature)
+
+top_n <- function(imp, model) {
+  s <- sort(imp / sum(imp) * 100, decreasing = TRUE)[seq_len(n_top)]
+  data.frame(model = model, rank = seq_len(n_top), predictor = names(s), importance_pct = round(as.numeric(s), 1))
+}
+top_tab <- bind_rows(top_n(imp_lasso, "LASSO"), top_n(imp_rf, "RandomForest"), top_n(imp_xgb, "XGBoost"))
+
+# ---------- 3) Final table ----------
+long_tab <- top_tab %>% left_join(metrics, by = "model") %>%
+  mutate(across(c(AUC, R2, RMSE), ~ round(.x, 3)))
+print(long_tab)
+
+compact <- top_tab %>%
+  mutate(txt = paste0(predictor, " (", importance_pct, "%)")) %>%
+  group_by(model) %>% summarise(top_predictors = paste(txt, collapse = "; "), .groups = "drop") %>%
+  left_join(metrics, by = "model") %>% mutate(across(c(AUC, R2, RMSE), ~ round(.x, 3)))
+print(compact)
+
+write.csv(long_tab, "top_predictors_by_model.csv", row.names = FALSE)   # for your paper
+
+library(gt)   # install.packages(c("gt", "webshot2")) if needed; webshot2 needs Chrome for PNG export
+
+# 1) Readable predictor names (edit the wording to match your questionnaire)
+nice <- c(risk_per_mari = "Perceived risk of marijuana", reaction_mari_m = "Mother's reaction: marijuana",
+          reaction_mari_p = "Father's reaction: marijuana", reaction_drink_m = "Mother's reaction: alcohol",
+          reaction_drink_p = "Father's reaction: alcohol", age = "Age", male = "Sex (male)",
+          atentos = "Parental attentiveness", drugs_in_school = "Drugs in school",
+          drugs_around_sch = "Drugs near school", risk_per_alc = "Perceived risk of alcohol",
+          risk_per_tob = "Perceived risk of tobacco")
+top_tab$predictor <- ifelse(top_tab$predictor %in% names(nice), unname(nice[top_tab$predictor]), top_tab$predictor)
+
+# 2) Build the table body
+mods <- c("LASSO", "RandomForest", "XGBoost")
+pred_rows <- top_tab %>%
+  mutate(cell = paste0(predictor, " (", importance_pct, "%)")) %>%
+  dplyr::select(rank, model, cell) %>%
+  tidyr::pivot_wider(names_from = model, values_from = cell) %>%
+  mutate(grp = "Top predictors (share of model importance)", label = as.character(rank)) %>%
+  dplyr::select(grp, label, all_of(mods))
+
+metric_rows <- metrics %>% filter(model %in% mods) %>%
+  mutate(across(c(AUC, R2, RMSE), ~ sprintf("%.2f", .x))) %>%
+  tidyr::pivot_longer(c(AUC, R2, RMSE), names_to = "label", values_to = "v") %>%
+  tidyr::pivot_wider(names_from = model, values_from = v) %>%
+  mutate(label = recode(label, R2 = "R\u00b2"), grp = "Performance on out-of-time test (2001\u20132023)") %>%
+  dplyr::select(grp, label, all_of(mods))
+
+tab_df <- bind_rows(pred_rows, metric_rows)
+
+# 3) Format
+tab <- gt(tab_df, groupname_col = "grp", rowname_col = "label") %>%
+  cols_label(RandomForest = "Random forest") %>%
+  tab_header(title = "Predicting the high-risk substance-use class",
+             subtitle = "Top predictors and test performance, by model") %>%
+  tab_source_note("Importance = share of each model's total (LASSO: standardized |coefficient|; random forest: impurity; XGBoost: gain). R\u00b2 and RMSE use predicted probabilities, survey-weighted.") %>%
+  tab_options(table.font.size = px(20), heading.title.font.size = px(30),
+              heading.subtitle.font.size = px(20), row_group.font.weight = "bold",
+              column_labels.font.weight = "bold", source_notes.font.size = px(14)) %>%
+  cols_align("left", columns = all_of(mods))
+tab
+
+# 4) Export for the presentation
+gtsave(tab, "model_table.png", vwidth = 1500)     # image to drop onto a slide
+gtsave(tab, "model_table.docx")                    # or an editable Word table
+
+```
+
